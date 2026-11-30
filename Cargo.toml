@@ -1,6 +1,6 @@
 [package]
 name = "iec61850-kit"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.90"
 authors = ["hupe1980"]
@@ -10,23 +10,19 @@ repository = "https://github.com/hupe1980/iec61850-kit"
 keywords = ["iec61850", "goose", "sampled-values", "mms", "substation"]
 categories = ["network-programming", "embedded", "no-std"]
 readme = "README.md"
-# Git-ignored files are never packaged; of the tracked ones, the site, the fuzz harness, CI and
-# the scripts are left out too.
 exclude = ["fuzz/", "site/", ".github/", "scripts/"]
 
 [lib]
 name = "iec61850_kit"
 
 [package.metadata.docs.rs]
-# The interesting surface is spread across the features; document all of them, and pass
-# `--cfg docsrs` so every gated item shows the feature it needs.
+# Show feature requirements in the API reference.
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std", "goose", "sv", "mms", "scl", "pcap", "client", "server"]
-# The crate is `no_std` + `alloc` everywhere; `alloc` is not optional. `std` adds the file- and
-# socket-facing surface.
+# The protocol cores require alloc. std enables file and socket I/O.
 std = []
 # Process-bus codecs, publisher scheduler and subscriber state machines (no_std + alloc).
 goose = []
@@ -68,16 +64,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 testcontainers = { version = "0.28", default-features = false, features = ["blocking"] }
 
 [lints.rust]
-# The library itself carries `#![forbid(unsafe_code)]` in `src/lib.rs`, which is the actual
-# guarantee and cannot be opted out of. This is `deny` rather than `forbid` so that a test
-# target can opt in deliberately and visibly: `tests/allocation.rs` installs a counting
-# global allocator, which is the only way to turn "the steady state allocates nothing" into
-# something a test can assert.
+# The library forbids unsafe code. The allocation test uses a counting global allocator.
 unsafe_code = "deny"
 missing_docs = "warn"
 unused_qualifications = "warn"
-# `docsrs` is set only by the docs.rs build (see [package.metadata.docs.rs]); declare it
-# so the lint does not report the crate's own gate as a typo.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
 
 [lints.clippy]
@@ -101,8 +91,6 @@ name = "ied"
 path = "src/bin/ied.rs"
 required-features = ["cli"]
 
-# Every test target states the features it needs, so `cargo test --features <subset>` builds
-# only the ones that can build.
 [[test]]
 name = "concepts"
 path = "tests/concepts.rs"
@@ -199,8 +187,6 @@ name = "process_bus_server"
 path = "tests/process_bus_server.rs"
 required-features = ["client", "server", "goose", "sv", "pcap"]
 
-# Examples state the features they use, so `cargo test --no-default-features` does not try to
-# build a GOOSE example without the GOOSE codec.
 [[example]]
 name = "goose_roundtrip"
 # Every example is a `std` binary — `Error` only implements `std::error::Error` there.

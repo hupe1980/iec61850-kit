@@ -1,18 +1,8 @@
 //! IEC 61850 for the substation process bus and the station bus.
 //!
-//! The **process bus** protocols carry protection signals and instrument-transformer
-//! measurements between intelligent electronic devices: **GOOSE** (IEC 61850-8-1) and
-//! **Sampled Values** (IEC 61850-9-2, the 9-2LE guideline, and IEC 61869-9). Both run as
-//! multicast frames directly over Ethernet, with no transport layer beneath them to absorb a
-//! mistake.
-//!
-//! The **station bus** carries **MMS** (ISO 9506), which IEC 61850-8-1 maps ACSI onto — and
-//! the six OSI layers it needs underneath: TPKT, COTP class 0, session, presentation and
-//! ACSE. Those are codecs here ([`proto::osi`], [`proto::mms`]), the association state
-//! machine over them is [`proto::mms::association`], and there are blocking ends on both
-//! sides of it: [`client`] browses, reads, writes, takes decoded and reassembled reports, runs
-//! all four control models, pulls files, reads logs and edits setting groups; [`server`] does
-//! the other half of every one of those, straight from an SCL file.
+//! GOOSE and Sampled Values carry protection signals and measurements over Ethernet.
+//! The MMS [client] and [server] provide station-bus services over TCP or an
+//! application-owned stream. The server loads its data model from SCL.
 //!
 //! # The shape of it
 //!
@@ -84,21 +74,13 @@
 //! primitive length, ASDUs per frame — *before* allocating, and the event queues every core
 //! hands its output through are bounded and count what they drop.
 //!
-//! Once running, the publishers and the receive path allocate nothing: buffers are cleared
-//! and rewritten, never regrown. That is asserted by a counting allocator, not claimed.
+//! Allocation tests cover GOOSE retransmissions and steady-state Sampled Values publishing
+//! and reception. A GOOSE subscriber allocates owned values on a state change.
 //!
 //! # Status
 //!
-//! Pre-1.0. The process bus is tested against real substation captures and, with the `net`
-//! feature, on live Linux and macOS interfaces; on the station bus, the six OSI layers, the
-//! association over them and both ends above it are verified against a real capture, against
-//! `tshark`, against each other over a socket, and against libiec61850's client and server.
-//! Applications can supply an established TLS stream to the blocking MMS adapters.
-//! Not included: a built-in IEC 62351-3 TLS profile and the IEC 62351-6 authentication extension. The API changes between
-//! minor versions, and nothing here has been through a conformance laboratory.
-//!
-//! The guide at <https://hupe1980.github.io/iec61850-kit/> covers the protocols themselves,
-//! and is explicit about what is verified and what is not.
+//! Minor releases can change the API before 1.0. See the [verification guide](https://hupe1980.github.io/iec61850-kit/docs/verification/)
+//! for tested peers, capture results and conformance limits.
 //!
 //! # Reading the comments
 //!
@@ -108,9 +90,7 @@
 //! Wireshark's dissector; ⚠ engineering judgement, not checked against the paywalled IEC text.
 
 #![cfg_attr(not(feature = "std"), no_std)]
-// docs.rs builds with every feature and on nightly, so each gated item can carry the
-// feature that unlocks it. Answering "which feature do I need for this?" from the page
-// itself is worth one nightly-only attribute.
+// docs.rs uses nightly to display feature requirements.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::missing_panics_doc))]
 #![forbid(unsafe_code)]

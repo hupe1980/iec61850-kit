@@ -4,20 +4,9 @@ description = "How iec61850-kit is tested: vendor captures re-encoded byte for b
 weight = 70
 +++
 
-Three kinds of evidence, strongest first:
-
-1. **A verdict from a tool this project did not write** — Wireshark's dissectors.
-2. **Agreement with another implementation** — a vendor IED's captured frames; libiec61850,
-   IEC61850bean and csp0924's crates, run against this stack in CI in both roles.
-3. **This crate's own tests** — which prove consistency, not correctness.
-
-A dissector says whether a PDU is well-formed; only a peer says whether it is the PDU that was
-expected, in the order it was expected. Both are used.
-
 ## Vendor captures, re-encoded exactly
 
-Every frame of a real capture is decoded, encoded again from the decoded values, and compared
-byte for byte.
+The capture tests decode frames and compare their re-encodings with the original bytes.
 
 | Capture | Contents | Result |
 |---|---|---|
@@ -53,9 +42,6 @@ server's bytes into this client, the captured client's bytes into this server. T
 bidirectional (11 confirmed services one way, 12 the other), and its 115 information reports
 are ICCP data-set reports, which the classifier must return as raw values rather than as IEC
 61850 reports.
-
-Client-against-server tests prove the two halves agree about the mapping. They do not prove
-either half is right; the next two sections do.
 
 ## Wireshark as the oracle
 
@@ -126,7 +112,7 @@ focused tests of its own.
 
 ## Fuzzing
 
-Thirteen `cargo-fuzz` targets, each run for 60 seconds on every push:
+Thirteen `cargo-fuzz` targets, each run for 60 seconds in CI:
 
 | Target | Exercises |
 |---|---|
@@ -202,9 +188,9 @@ before allocating. Event queues are bounded and count what they drop.
 
 ## Other gates
 
-Every push runs `rustfmt`, `clippy` with warnings denied, a `no_std` build for
+CI runs `rustfmt`, `clippy` with warnings denied, a `no_std` build for
 `thumbv7em-none-eabihf`, the MSRV (1.90) check, and a build and doctest of every feature on its
-own — `std`, `goose`, `sv`, `mms`, `scl`, `pcap`, `client`, `server`, `cli` — and with none.
+own — `std`, `goose`, `sv`, `mms`, `scl`, `pcap`, `client`, `server`, `log-redb`, `net`, `cli` — and with none.
 Documentation is built with warnings denied on the all-features build docs.rs serves.
 
 The blocking MMS stream test uses a verified rustls connection to identify the IED, read
@@ -214,7 +200,7 @@ the report owner and receive an unsolicited report. It exercises application-man
 
 - **No conformance certificate.** IEC 61850-10 test procedures, run by UCAIug-accredited
   laboratories, have not been applied.
-- **Three peers, not the field.** libiec61850, IEC61850bean and csp0924's crates agree with this
+- **Peer coverage.** libiec61850, IEC61850bean and csp0924's crates agree with this
   crate on the scenarios above; a vendor IED may still differ. csp0924's server is covered for
   browse and read only, because it does not take control blocks from the SCL file.
 - **Some rules come from secondary sources.** The IEC standards are paywalled; where a rule is

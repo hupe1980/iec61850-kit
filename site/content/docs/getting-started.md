@@ -10,8 +10,7 @@ weight = 10
 cargo add iec61850-kit
 ```
 
-The package is `iec61850-kit`; the library it provides is `iec61850_kit`, as Cargo's usual
-hyphen-to-underscore rule implies. (`iec61850` on crates.io belongs to an unrelated project.)
+Use Rust 1.90 or later. Import the library as `iec61850_kit`.
 
 | Feature | Effect |
 |---|---|
@@ -19,7 +18,7 @@ hyphen-to-underscore rule implies. (`iec61850` on crates.io belongs to an unrela
 | `goose` *(default)* | GOOSE codec, publisher and subscriber |
 | `sv` *(default)* | Sampled Values codec, publisher and subscriber |
 | `mms` *(default)* | The OSI stack (TPKT, COTP, session, presentation, ACSE), the MMS PDUs, and the association state machine over all six |
-| `client` *(default)* | The blocking MMS client over TCP — browse, read, write, reporting, control, files, logs, setting groups. Implies `std` and `mms`; adds no dependency |
+| `client` *(default)* | Blocking MMS over TCP or an application-owned stream, plus the transport-independent FSCH tariff reader. Enables `std` and `mms` |
 | `server` *(default)* | The blocking MMS server: an SCL file is the namespace, with a report engine, the four control models, setting groups, a sandboxed file store and logs. Implies `std`, `mms` and `scl` |
 | `scl` *(default)* | Load an IED model from ICD/CID/SCD files. Pulls in `roxmltree` |
 | `pcap` *(default)* | Read and write classic pcap capture files |
@@ -27,8 +26,7 @@ hyphen-to-underscore rule implies. (`iec61850` on crates.io belongs to an unrela
 | `net` | GOOSE and SV on a live interface (Linux AF_PACKET, macOS/FreeBSD BPF) through [`rawether`](https://crates.io/crates/rawether) |
 | `cli` | The `ied` command line. Implies every other feature |
 
-There is no `alloc` feature: the crate is `no_std` **+ alloc** in every configuration. Every
-feature builds on its own, and so does none of them.
+Disable default features for a `no_std` build. The protocol cores require an allocator.
 
 ```bash
 cargo add iec61850-kit --no-default-features --features goose   # GOOSE on an MCU
@@ -37,8 +35,7 @@ cargo install iec61850-kit --features cli                       # …or from sou
 ```
 
 The crate has **no mandatory dependencies**. The optional ones come with a feature each:
-`roxmltree` (`scl`), `redb` (`log-redb`) and `rawether` (`net`). The MMS client and server are
-blocking, so there is no async runtime in the tree.
+`roxmltree` (`scl`), `redb` (`log-redb`) and `rawether` (`net`). The blocking client and server require no async runtime.
 
 ## Decode a frame
 

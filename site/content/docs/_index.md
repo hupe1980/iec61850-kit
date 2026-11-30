@@ -27,16 +27,3 @@ These pages are the guide. The per-item API reference lives on
 | Configure any of it from an ICD or SCD file | [SCL and the IED model](@/docs/scl.md) |
 | Do all of that from a shell | [Command line](@/docs/cli.md) |
 | Know what is actually proven, and what is not | [Verification](@/docs/verification.md) |
-
-## At a glance
-
-| | |
-|---|---|
-| Protocols | GOOSE (IEC 61850-8-1), Sampled Values (IEC 61850-9-2, 9-2LE, IEC 61869-9), MMS with its OSI stack (TPKT, COTP, session, presentation, ACSE) and a **client and server** over it: browse, read, write, reporting, control, files, logs, setting groups, LGOS/LSVS supervision |
-| Edition | 2.1 semantics, including the Edition 2 simulation bit |
-| Security | GOOSE replay protection, optional MMS ACSE password, application-managed TLS for MMS, file writes disabled by default |
-| Engineering | SCL (IEC 61850-6) schema versions 2003 through 2007B4: model loading, `Inputs/ExtRef` subscription resolution, the engineering checks the schema does not make, and editing that leaves untouched bytes untouched |
-| Dependencies | all optional, per feature: `roxmltree` (SCL), `redb` (durable log), `rawether` (live interfaces). The protocol cores have none; client and server are blocking and need no async runtime |
-| Targets | `std`, and `no_std` + `alloc` on `thumbv7em-none-eabihf` |
-| MSRV | 1.90 (Rust 2024 edition) |
-| License | MIT OR Apache-2.0 |

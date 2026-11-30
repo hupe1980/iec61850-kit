@@ -43,8 +43,8 @@ CONCEPT.md
 # a stale copy is ignored by the same line.
 /specs/
 /.specify/
+/.agents/
 /.claude/
-/.agents/skills/speckit-*/
 .DS_Store
 
 # Fuzzing corpora and working artifacts. `fuzz/regressions/` is deliberately *not* ignored:
