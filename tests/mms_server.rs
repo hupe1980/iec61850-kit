@@ -386,6 +386,12 @@ fn a_buffered_block_keeps_what_happened_while_nobody_was_listening() {
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "and they are in order: {ids:?}");
     assert!(seen.iter().all(|r| r.buf_ovfl != Some(true)), "nothing was lost, so nothing claims it was");
     c.release().unwrap();
+    // Wait until the server has dropped the association: a change committed before then is
+    // reported to the closing association, counts as sent, and is rightly not resent.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while handle.associations() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     // The client goes away, two more things happen, and it comes back. It must get **those
     // two** and not the whole buffer again: the block remembers where it got to, and the
