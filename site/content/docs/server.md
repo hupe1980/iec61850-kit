@@ -1,6 +1,6 @@
 +++
 title = "Server"
-description = "Serve an IEC 61850 model from an SCL file: the MMS namespace, reads and writes, a report engine with buffering and segmentation, all four control models, setting groups, a sandboxed file store with SetFile, durable logs, and the GOOSE and SV a client enables — with no generated model and no build step."
+description = "Serve an IEC 61850 or IEC 61400-25 wind farm model from an SCL file in Rust: MMS reads and writes, reports, all four control models, setting groups, files, logs and GOOSE/SV publishing, with no generated code."
 weight = 47
 +++
 
@@ -137,8 +137,9 @@ txn.set("IED1LD0/PTRC1$ST$Tr$q", Value::quality(Quality::GOOD));
 txn.commit();                       // → reports, log entries, in that order
 ```
 
-At `commit` the report engine evaluates triggers and the log writes its entry. A value of the
-wrong type — from a client or the application — is refused with `type-inconsistent`.
+At `commit` the report engine evaluates triggers and the log writes its entry. A structure is
+written whole, `txn.set("…$MX$TotW$mag", Value::analogue(1234.5))`, or not at all. A value of
+the wrong type, from a client or the application, is refused with `type-inconsistent`.
 
 ## Reporting
 
@@ -299,8 +300,24 @@ server.on_control(Box::new(|event| match event.stage {
 }));
 ```
 
-Without a hook every command is accepted and applied to the object's `stVal`. The `AddCause` a
-hook returns is what the client is told.
+Without a hook every command is accepted and applied to the object's status: `stVal`, or
+`mxVal` and its `t` for an analogue setpoint (`APC`, `BAC`). The `AddCause` a hook returns is
+what the client is told.
+
+The hook runs while the server holds its model, so it must not call the `ServerHandle`; that
+deadlocks. Send the accepted command to another thread and commit the process's response there:
+
+```rust
+let (tx, rx) = std::sync::mpsc::channel();
+server.on_control(Box::new(move |event| {
+    let _ = tx.send(event.request.ctl_val.clone());
+    Ok(())
+}));
+let updates = server.handle();
+std::thread::spawn(move || for value in rx {
+    updates.txn().set("IED1LD0/MMXU1$MX$TotW$mag", value).commit();
+});
+```
 
 **Time-activated operate.** An `Oper` whose `operTm` is in the future is armed: the write
 succeeds and the `CommandTermination` arrives when it runs. The hook is asked at execution time.
@@ -318,6 +335,38 @@ Rules the server enforces:
   with `AddCause::BlockedByMode`; *test* accepts only commands with `Test` set, other modes only
   without. `Beh` is read first, `Mod` as fallback; a value outside `1..=5` reads as *on*.
   `Cancel` is exempt.
+
+## Wind farms (IEC 61400-25)
+
+IEC 61400-25-4 maps the wind power plant model onto IEC 61850-8-1 MMS, so a wind farm is an
+SCL file served like any other. The `wind_farm` example serves three 3 MW turbines and a plant
+controller, and curtails them with an ordinary control:
+
+```bash
+cargo run --example wind_farm
+```
+
+```rust
+c.control("WPPPLANT/WAPC1.WSpt").execute(&Value::analogue(6.0e6))?;  // each turbine → 2 MW
+```
+
+The same from the shell, against `ied sim examples/wind_farm/farm.icd`:
+
+```bash
+ied mms control 127.0.0.1 WPPPLANT/WAPC1.WSpt 6000000 --type analogue
+```
+
+The file uses the logical node classes of IEC 61400-25-2 Ed. 2 (2015): `WTUR`, `WGEN`, `WROT`,
+`WCNV`, `WNAC`, `WMET` (nacelle wind, which Ed. 2 moved out of `WNAC`), `WAPC`, `WRPC` and
+`WALM`. Its data objects take IEC 61850-7-3 CDC shapes, because the attribute tables of Ed. 2's
+own wind CDCs are not public. The file's header says which object names are confirmed. The
+classes are not checked against an NSD, because none is published for Ed. 2.
+
+The example's controller shares a setpoint equally among turbines whose `Beh` is on, caps each
+at its rating, and refuses a negative, non-finite or above-rated setpoint with
+`InconsistentParameters`. Ramps and dispatch are yours to replace. The example listens on
+loopback; on a farm network, serve each association over TLS with
+[`serve_stream`](#serve-an-established-tls-connection).
 
 ## Files
 

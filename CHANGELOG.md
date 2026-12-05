@@ -12,6 +12,20 @@ matter to a device on the other end of a substation LAN rather than to a compile
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-05
+
+### Added
+
+- Serve a wind farm (IEC 61400-25-2 Ed. 2 over 61850-8-1) and curtail it: `cargo run --example wind_farm`.
+- `Ied::write` writes a leaf or a whole structure; `Txn::set` accepts structures too.
+- `Value::analogue(f)` builds an `AnalogueValue`; `ied mms write|control --type analogue` sends one.
+
+### Changed
+
+- ⚠ An accepted operate on an analogue setpoint (`APC`, `BAC`) now updates its `mxVal` and `t`, which can trigger a report.
+- A structure write that does not fit the model now writes nothing; before, the members ahead of the misfit were kept.
+- `Error::ControlRejected` names the `AddCause` in its message.
+
 ## [0.8.1] — 2026-11-30
 
 ### Fixed

@@ -1,0 +1,18 @@
+# iec61850-kit
+
+> IEC 61850 for Rust: GOOSE and Sampled Values, an MMS client and server over the full OSI stack, SCL loading and editing, and the `ied` command line. Panic-free, sans-IO, no_std-capable. MIT OR Apache-2.0.
+
+## Docs
+- [Getting started](https://hupe1980.github.io/iec61850-kit/docs/getting-started/): install, first program, examples
+- [GOOSE](https://hupe1980.github.io/iec61850-kit/docs/goose/): publish and subscribe, replay and liveness checks
+- [Sampled Values](https://hupe1980.github.io/iec61850-kit/docs/sampled-values/): 9-2LE and 61869-9 streams, merging units
+- [MMS client](https://hupe1980.github.io/iec61850-kit/docs/mms/): browse, read, write, reports, controls, files, logs, FSCH tariffs
+- [Server](https://hupe1980.github.io/iec61850-kit/docs/server/): serve an SCL model, controls, reports, logs, wind farms (IEC 61400-25)
+- [SCL](https://hupe1980.github.io/iec61850-kit/docs/scl/): load, validate and edit ICD, CID and SCD files
+- [Command line](https://hupe1980.github.io/iec61850-kit/docs/cli/): `ied sim`, `ied mms`, `ied goose`, `ied sv`, `ied scl`
+- [Verification](https://hupe1980.github.io/iec61850-kit/docs/verification/): Wireshark, interop peers, fuzzing, limits
+
+## Reference
+- [API reference](https://docs.rs/iec61850-kit)
+- [Source](https://github.com/hupe1980/iec61850-kit)
+- [Changelog](https://github.com/hupe1980/iec61850-kit/blob/main/CHANGELOG.md)

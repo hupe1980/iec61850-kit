@@ -24,6 +24,7 @@ These pages are the guide. The per-item API reference lives on
 | Browse, read, report and control over the station bus | [MMS](@/docs/mms.md) |
 | Read a daily grid tariff | [FSCH schedules](@/docs/mms.md#daily-grid-tariffs) |
 | Serve a model from an SCL file — be the IED | [Server](@/docs/server.md) |
+| Serve a wind farm (IEC 61400-25) and curtail it | [Wind farms](@/docs/server.md#wind-farms-iec-61400-25) |
 | Configure any of it from an ICD or SCD file | [SCL and the IED model](@/docs/scl.md) |
 | Do all of that from a shell | [Command line](@/docs/cli.md) |
 | Know what is actually proven, and what is not | [Verification](@/docs/verification.md) |

@@ -3,7 +3,10 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The reference corpus: `$IEC61850_REFERENCE`, or the maintainer's local copy inside the
 /// repository when it is unset or empty. Neither exists in CI or in a fresh clone — the corpus is
@@ -891,4 +894,63 @@ fn tcp_frame(to_server: bool, src_port: u16, dst_port: u16, seq: u32, ack: u32, 
     f.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
     f.extend_from_slice(payload);
     f
+}
+
+/// Everything one association exchanged, in wire order.
+pub type Recording = Arc<Mutex<Vec<(bool, Vec<u8>)>>>;
+
+/// A TCP relay in front of `target` that records every byte in both directions.
+///
+/// A capture is what the oracle needs and there is no hook inside the socket; a proxy keeps
+/// the client and the server exactly as they ship.
+pub fn recording_proxy(target: String) -> (String, Recording) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let log: Recording = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    std::thread::spawn(move || {
+        let Ok((client, _)) = listener.accept() else { return };
+        let Ok(server) = TcpStream::connect(&target) else { return };
+        let up = copy(client.try_clone().expect("clone"), server.try_clone().expect("clone"), true, Arc::clone(&sink));
+        let down = copy(server, client, false, sink);
+        let _ = up.join();
+        let _ = down.join();
+    });
+    (addr, log)
+}
+
+fn copy(mut from: TcpStream, mut to: TcpStream, to_server: bool, log: Recording) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut l) = log.lock() {
+                        l.push((to_server, buf[..n].to_vec()));
+                    }
+                    if to.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    })
+}
+
+/// Dissect a recorded association and return `tshark -T json`.
+///
+/// The capture is named after the caller, not just the process: `cargo test` runs the tests in
+/// this file on threads of **one** process, so a shared file name is two tests dissecting each
+/// other's bytes — which looks exactly like an encoding defect and is not one.
+pub fn dissect(name: &str, packets: &[(bool, Vec<u8>)]) -> String {
+    let tshark = tshark().expect("tshark present");
+    let dir = std::env::temp_dir().join(format!("iec61850-kit-mms-oracle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcap = dir.join(format!("{name}.pcap"));
+    write_pcap_tcp(&pcap, packets);
+    let out = std::process::Command::new(tshark).args(["-r"]).arg(&pcap).args(["-T", "json"]).output().expect("run tshark");
+    assert!(out.status.success(), "tshark failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }

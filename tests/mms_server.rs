@@ -2811,3 +2811,46 @@ fn stream_server_expires_an_idle_handshake_and_recovers_capacity() {
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(server.handle().associations(), 0);
 }
+
+/// A structure is written whole or not at all.
+#[test]
+fn a_structure_write_is_all_or_nothing() {
+    let mut ied = Ied::from_scl(RELAY, Some("IED1")).expect("load");
+    let mag = "IED1LD0/MMXU1$MX$TotW$mag";
+    ied.write(mag, Value::analogue(42.5)).expect("a whole AnalogueValue");
+    assert_eq!(ied.read_reference(mag), Some(Value::analogue(42.5)));
+    for wrong in [Value::Structure(vec![]), Value::Structure(vec![Value::Boolean(true)]), Value::Float32(1.0)] {
+        assert!(ied.write(mag, wrong).is_err());
+        assert_eq!(ied.read_reference(mag), Some(Value::analogue(42.5)), "a refused write leaves the value");
+    }
+}
+
+/// With no hook, an accepted analogue setpoint becomes the object's `mxVal`, stamped.
+#[test]
+fn an_operated_analogue_setpoint_is_published_without_a_hook() {
+    // The relay plus a generic analogue control (`GAPC`), so the rule is not a wind special.
+    let xml = RELAY
+        .replace(
+            r#"<LN lnClass="PTRC""#,
+            r#"<LN lnClass="GAPC" inst="1" prefix="" lnType="GAPC_T"><DOI name="SPCSO"><DAI name="ctlModel"><Val>direct-with-normal-security</Val></DAI></DOI></LN><LN lnClass="PTRC""#,
+        )
+        .replace(
+            "</DataTypeTemplates>",
+            r#"<LNodeType id="GAPC_T" lnClass="GAPC"><DO name="SPCSO" type="APC_T"/></LNodeType>
+            <DOType id="APC_T" cdc="APC">
+              <DA name="mxVal" fc="MX" bType="Struct" type="AnalogueValue_T"/><DA name="t" fc="MX" bType="Timestamp"/>
+              <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/><DA name="Oper" fc="CO" bType="Struct" type="ApcOper_T"/>
+            </DOType>
+            <DAType id="ApcOper_T">
+              <BDA name="ctlVal" bType="Struct" type="AnalogueValue_T"/><BDA name="origin" bType="Struct" type="Originator_T"/>
+              <BDA name="ctlNum" bType="INT8U"/><BDA name="T" bType="Timestamp"/><BDA name="Test" bType="BOOLEAN"/><BDA name="Check" bType="Check"/>
+            </DAType></DataTypeTemplates>"#,
+        );
+    let server = Server::bind("127.0.0.1:0", Ied::from_scl(&xml, Some("IED1")).expect("load")).expect("bind");
+    let addr = server.local_addr().expect("addr").to_string();
+    std::thread::spawn(move || server.run());
+    let mut c = Client::connect(&addr).expect("connect");
+    c.control("IED1LD0/GAPC1.SPCSO").execute(&Value::analogue(42.5)).expect("operate");
+    assert_eq!(c.read("IED1LD0/GAPC1.SPCSO.mxVal.f", Fc::MX).expect("read").as_f64(), Some(42.5));
+    assert!(c.read("IED1LD0/GAPC1.SPCSO.t", Fc::MX).expect("read").as_utc_time().is_some_and(|t| t.seconds > 0));
+}

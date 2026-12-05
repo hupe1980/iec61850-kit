@@ -21,7 +21,7 @@ use super::log::Logs;
 use super::rcb::{Engine, Outgoing};
 use super::sg::SettingGroups;
 use super::tracking::{self, Tracking};
-use super::tree::{self, VarKind};
+use super::tree;
 use crate::ber::{Cursor, Encoder};
 use crate::common::{Clock, EntryTime, Error, Instant, Now, Result, ServiceError, ServiceType, SystemClock, Tracked, TrackingCdc};
 use alloc::boxed::Box;
@@ -1369,29 +1369,9 @@ impl Acsi {
         let _ = self.ied.set_internal(&reference, Value::OctetString(identity));
     }
 
-    /// A plain write into the value store, with the structure walk.
+    /// A plain write into the value store, a structure component by component.
     fn write_value(&mut self, reference: &str, value: Value) -> core::result::Result<(), i64> {
-        // A structure write is applied component by component, in the model's order, so that
-        // writing a whole `Oper` and writing its `ctlVal` reach the same place.
-        if let Some(node) = self.ied.node_at(reference) {
-            if node.is_structure() {
-                let Value::Structure(members) = &value else { return Err(super::ied::DATA_ACCESS_TYPE_INCONSISTENT) };
-                if members.len() != node.children.len() {
-                    return Err(super::ied::DATA_ACCESS_TYPE_INCONSISTENT);
-                }
-                let paths: Vec<String> = node.children.iter().map(|c| alloc::format!("{reference}{}{}", tree::SEP, c.name)).collect();
-                for (path, member) in paths.iter().zip(members) {
-                    self.write_value(path, member.clone())?;
-                }
-                return Ok(());
-            }
-            if !matches!(node.kind, VarKind::Leaf(_)) {
-                return Err(DATA_ACCESS_NON_EXISTENT);
-            }
-        } else {
-            return Err(DATA_ACCESS_NON_EXISTENT);
-        }
-        self.ied.write_leaf(reference, value)
+        self.ied.write(reference, value)
     }
 
     /// The full MMS references a variable access names, expanding a data set.

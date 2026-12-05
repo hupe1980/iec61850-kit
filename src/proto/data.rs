@@ -462,6 +462,17 @@ impl Value {
         Value::BitString { unused: 6, bytes: alloc::vec![pos.to_code() << 6] }
     }
 
+    /// An IEC 61850-7-3 `AnalogueValue` with its floating-point member, `{ f }`: the shape of
+    /// an analogue `ctlVal`, `mxVal` and `mag`.
+    ///
+    /// ```
+    /// # use iec61850_kit::proto::data::Value;
+    /// assert_eq!(Value::analogue(2.0e6), Value::Structure(vec![Value::Float32(2.0e6)]));
+    /// ```
+    pub fn analogue(f: f32) -> Value {
+        Value::Structure(alloc::vec![Value::Float32(f)])
+    }
+
     /// The members of an `array [1]` or `structure [2]`.
     ///
     /// A data-set member is usually a structure — `Tr` as an `ACT` is `{general, q, t}` —

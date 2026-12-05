@@ -30,7 +30,7 @@ use iec61850_kit::pcap::{Capture, Writer};
 use iec61850_kit::proto::data::{Typed, Value as IedValue};
 use iec61850_kit::proto::ethernet::{ETHERTYPE_GOOSE, ETHERTYPE_GSE_MGMT, ETHERTYPE_SV, Frame, FrameHeader, MacAddr, VlanTag};
 use iec61850_kit::proto::goose::{GoosePduView, Subscriber as GooseSubscriber, SubscriberConfig, SubscriberEvent, SubscriptionKey};
-use iec61850_kit::proto::mms::control::{AddCause, Check, ControlModel, OriginCategory};
+use iec61850_kit::proto::mms::control::{Check, ControlModel, OriginCategory};
 use iec61850_kit::proto::mms::file;
 use iec61850_kit::proto::mms::report::{OptFlds, ReasonCode, Report, TrgOps};
 use iec61850_kit::proto::mms::typespec::TypeSpec;
@@ -107,8 +107,8 @@ Live options (goose sniff, sv monitor):
                             a write to ST and MX — those are what the process reports.
                             Settings are SP/SE, configuration CF, description DC.
     --password <TEXT>       ACSE password (IEC 61850-8-1 authentication)
-    --type <bool|int|uint|float|string>
-                            how to encode the value of `mms write` (default bool)
+    --type <bool|int|uint|float|analogue|string>
+                            how to encode the value of `mms write` and `mms control` (default bool)
     --timeout <SECONDS>     how long to wait for an answer (default 30)
     --seconds <N>           how long `mms report` listens (default 30)
     --rcb <REF>             report control block for `mms report` to enable
@@ -2069,9 +2069,6 @@ fn mms_control(host: &str, reference: &str, literal: &str, args: &[&str]) -> Res
             println!("{reference} <- {} (command termination + for {})", show_value(&value), t.control_object());
             Ok(())
         }
-        Err(iec61850_kit::Error::ControlRejected { add_cause }) => {
-            Err(format!("{reference}: refused — {:?} (AddCause {add_cause})", AddCause::from_code(add_cause)))
-        }
         Err(e) => Err(format!("{reference}: {e}")),
     }
 }
@@ -2134,7 +2131,8 @@ fn parse_value(kind: &str, literal: &str) -> Result<IedValue, String> {
         "uint" => IedValue::Unsigned(literal.parse().map_err(|_| format!("`{literal}` is not an unsigned integer"))?),
         "float" => IedValue::Float32(literal.parse().map_err(|_| format!("`{literal}` is not a number"))?),
         "string" => IedValue::VisibleString(literal.to_string()),
-        other => return Err(format!("unknown --type `{other}`; use bool, int, uint, float or string")),
+        "analogue" => IedValue::analogue(literal.parse().map_err(|_| format!("`{literal}` is not a number"))?),
+        other => return Err(format!("unknown --type `{other}`; use bool, int, uint, float, analogue or string")),
     })
 }
 

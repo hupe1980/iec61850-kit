@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  A wind power plant server: three 3 MW turbines (WTG1..WTG3) and the plant controller (PLANT).
+
+  Logical node classes: IEC 61400-25-2 Ed. 2 (2015), clause 6. Mapping: IEC 61400-25-4 Ed. 2
+  (2016) onto IEC 61850-8-1 MMS. Nacelle wind is in WMET because Ed. 2 moved the external met
+  sensors out of WNAC.
+
+  Data objects use IEC 61850-7-3 CDC shapes (MV, APC, ENS, INS, BCR). Ed. 2 keeps its own wind
+  CDCs (SPV, STV, CMD, CTE, ...), whose attribute tables are not public. The Ed. 3 draft uses
+  7-3 CDCs instead.
+
+  Object names: WTUR.W and WTUR.TurSt follow public example models. The rest are not confirmed
+  against the standard text, and are built from IEC 61850-7-4 abbreviations: WGEN.W,
+  WROT.RotSpd, WNAC.Dir, WMET.HorWdSpd (as in MMET) and the plant setpoint WAPC.WSpt.
+  Availability is each node's Beh (IEC 61850-7-4).
+-->
+<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4">
+  <Header id="wind-farm" version="1" revision="0" toolID="iec61850-kit"/>
+  <IED name="WPP" manufacturer="iec61850-kit" type="wind-power-plant">
+    <Services>
+      <GetDirectory/><GetDataObjectDefinition/><GetDataSetValue/><DataSetDirectory/>
+      <ReadWrite/><GetCBValues/><ConfReportControl max="4"/><ReportSettings cbName="Conf" datSet="Conf" rptID="Dyn" optFields="Dyn" bufTime="Dyn" trgOps="Dyn" intgPd="Dyn"/>
+    </Services>
+    <AccessPoint name="P1"><Server>
+      <LDevice inst="WTG1">
+        <LN0 lnClass="LLN0" inst="" lnType="LLN0_T">
+          <DataSet name="dsOutput">
+            <FCDA ldInst="WTG1" lnClass="WTUR" lnInst="1" doName="W" fc="MX"/>
+            <FCDA ldInst="WTG1" lnClass="WGEN" lnInst="1" doName="W" fc="MX"/>
+          </DataSet>
+          <ReportControl name="rpOutput" datSet="dsOutput" confRev="1" rptID="WTG1Output" bufTime="0">
+            <TrgOps dchg="true" qchg="true"/><OptFields seqNum="true" timeStamp="true" dataSet="true" reasonCode="true"/>
+          </ReportControl>
+        </LN0>
+        <LN lnClass="WTUR" inst="1" lnType="WTUR_T"><DOI name="W"><SDI name="mag"><DAI name="f"><Val>3000000</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WGEN" inst="1" lnType="WGEN_T"><DOI name="W"><SDI name="mag"><DAI name="f"><Val>3000000</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WROT" inst="1" lnType="WROT_T"><DOI name="RotSpd"><SDI name="mag"><DAI name="f"><Val>14.5</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WCNV" inst="1" lnType="WCNV_T"/>
+        <LN lnClass="WNAC" inst="1" lnType="WNAC_T"><DOI name="Dir"><SDI name="mag"><DAI name="f"><Val>270</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WMET" inst="1" lnType="WMET_T"><DOI name="HorWdSpd"><SDI name="mag"><DAI name="f"><Val>12</Val></DAI></SDI></DOI></LN>
+      </LDevice>
+      <LDevice inst="WTG2">
+        <LN0 lnClass="LLN0" inst="" lnType="LLN0_T">
+          <DataSet name="dsOutput">
+            <FCDA ldInst="WTG2" lnClass="WTUR" lnInst="1" doName="W" fc="MX"/>
+            <FCDA ldInst="WTG2" lnClass="WGEN" lnInst="1" doName="W" fc="MX"/>
+          </DataSet>
+          <ReportControl name="rpOutput" datSet="dsOutput" confRev="1" rptID="WTG2Output" bufTime="0">
+            <TrgOps dchg="true" qchg="true"/><OptFields seqNum="true" timeStamp="true" dataSet="true" reasonCode="true"/>
+          </ReportControl>
+        </LN0>
+        <LN lnClass="WTUR" inst="1" lnType="WTUR_T"><DOI name="W"><SDI name="mag"><DAI name="f"><Val>3000000</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WGEN" inst="1" lnType="WGEN_T"><DOI name="W"><SDI name="mag"><DAI name="f"><Val>3000000</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WROT" inst="1" lnType="WROT_T"><DOI name="RotSpd"><SDI name="mag"><DAI name="f"><Val>14.5</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WCNV" inst="1" lnType="WCNV_T"/>
+        <LN lnClass="WNAC" inst="1" lnType="WNAC_T"><DOI name="Dir"><SDI name="mag"><DAI name="f"><Val>270</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WMET" inst="1" lnType="WMET_T"><DOI name="HorWdSpd"><SDI name="mag"><DAI name="f"><Val>12</Val></DAI></SDI></DOI></LN>
+      </LDevice>
+      <LDevice inst="WTG3">
+        <LN0 lnClass="LLN0" inst="" lnType="LLN0_T">
+          <DataSet name="dsOutput">
+            <FCDA ldInst="WTG3" lnClass="WTUR" lnInst="1" doName="W" fc="MX"/>
+            <FCDA ldInst="WTG3" lnClass="WGEN" lnInst="1" doName="W" fc="MX"/>
+          </DataSet>
+          <ReportControl name="rpOutput" datSet="dsOutput" confRev="1" rptID="WTG3Output" bufTime="0">
+            <TrgOps dchg="true" qchg="true"/><OptFields seqNum="true" timeStamp="true" dataSet="true" reasonCode="true"/>
+          </ReportControl>
+        </LN0>
+        <LN lnClass="WTUR" inst="1" lnType="WTUR_T"><DOI name="W"><SDI name="mag"><DAI name="f"><Val>3000000</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WGEN" inst="1" lnType="WGEN_T"><DOI name="W"><SDI name="mag"><DAI name="f"><Val>3000000</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WROT" inst="1" lnType="WROT_T"><DOI name="RotSpd"><SDI name="mag"><DAI name="f"><Val>14.5</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WCNV" inst="1" lnType="WCNV_T"/>
+        <LN lnClass="WNAC" inst="1" lnType="WNAC_T"><DOI name="Dir"><SDI name="mag"><DAI name="f"><Val>270</Val></DAI></SDI></DOI></LN>
+        <LN lnClass="WMET" inst="1" lnType="WMET_T"><DOI name="HorWdSpd"><SDI name="mag"><DAI name="f"><Val>12</Val></DAI></SDI></DOI></LN>
+      </LDevice>
+      <LDevice inst="PLANT">
+        <LN0 lnClass="LLN0" inst="" lnType="LLN0_T"/>
+        <LN lnClass="WAPC" inst="1" lnType="WAPC_T">
+          <DOI name="WSpt">
+            <SDI name="mxVal"><DAI name="f"><Val>9000000</Val></DAI></SDI>
+            <DAI name="ctlModel"><Val>direct-with-normal-security</Val></DAI>
+          </DOI>
+        </LN>
+        <LN lnClass="WRPC" inst="1" lnType="WRPC_T"/>
+        <LN lnClass="WALM" inst="1" lnType="WALM_T"/>
+      </LDevice>
+    </Server></AccessPoint>
+  </IED>
+  <DataTypeTemplates>
+    <LNodeType id="LLN0_T" lnClass="LLN0"><DO name="Beh" type="ENS_Beh"/></LNodeType>
+    <LNodeType id="WTUR_T" lnClass="WTUR"><DO name="Beh" type="ENS_Beh"/><DO name="TurSt" type="INS_T"/><DO name="W" type="MV_T"/><DO name="TotWh" type="BCR_T"/></LNodeType>
+    <LNodeType id="WGEN_T" lnClass="WGEN"><DO name="Beh" type="ENS_Beh"/><DO name="W" type="MV_T"/></LNodeType>
+    <LNodeType id="WROT_T" lnClass="WROT"><DO name="Beh" type="ENS_Beh"/><DO name="RotSpd" type="MV_T"/></LNodeType>
+    <LNodeType id="WCNV_T" lnClass="WCNV"><DO name="Beh" type="ENS_Beh"/></LNodeType>
+    <LNodeType id="WNAC_T" lnClass="WNAC"><DO name="Beh" type="ENS_Beh"/><DO name="Dir" type="MV_T"/></LNodeType>
+    <LNodeType id="WMET_T" lnClass="WMET"><DO name="Beh" type="ENS_Beh"/><DO name="HorWdSpd" type="MV_T"/></LNodeType>
+    <LNodeType id="WAPC_T" lnClass="WAPC"><DO name="Beh" type="ENS_Beh"/><DO name="WSpt" type="APC_T"/></LNodeType>
+    <LNodeType id="WRPC_T" lnClass="WRPC"><DO name="Beh" type="ENS_Beh"/></LNodeType>
+    <LNodeType id="WALM_T" lnClass="WALM"><DO name="Beh" type="ENS_Beh"/></LNodeType>
+    <DOType id="ENS_Beh" cdc="ENS">
+      <DA name="stVal" fc="ST" bType="Enum" type="Beh_E" dchg="true"><Val>on</Val></DA>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
+      <DA name="t" fc="ST" bType="Timestamp"/>
+    </DOType>
+    <DOType id="INS_T" cdc="INS">
+      <DA name="stVal" fc="ST" bType="INT32" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
+      <DA name="t" fc="ST" bType="Timestamp"/>
+    </DOType>
+    <DOType id="BCR_T" cdc="BCR">
+      <DA name="actVal" fc="ST" bType="INT64" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
+      <DA name="t" fc="ST" bType="Timestamp"/>
+    </DOType>
+    <DOType id="MV_T" cdc="MV">
+      <DA name="mag" fc="MX" bType="Struct" type="AnalogueValue_T" dchg="true"/>
+      <DA name="q" fc="MX" bType="Quality" qchg="true"/>
+      <DA name="t" fc="MX" bType="Timestamp"/>
+    </DOType>
+    <DOType id="APC_T" cdc="APC">
+      <DA name="mxVal" fc="MX" bType="Struct" type="AnalogueValue_T" dchg="true"/>
+      <DA name="q" fc="MX" bType="Quality" qchg="true"/>
+      <DA name="t" fc="MX" bType="Timestamp"/>
+      <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/>
+      <DA name="SBO" fc="CO" bType="ObjRef"/>
+      <DA name="SBOw" fc="CO" bType="Struct" type="APCOper_T"/>
+      <DA name="Oper" fc="CO" bType="Struct" type="APCOper_T"/>
+      <DA name="Cancel" fc="CO" bType="Struct" type="APCCancel_T"/>
+    </DOType>
+    <DAType id="AnalogueValue_T"><BDA name="f" bType="FLOAT32"/></DAType>
+    <DAType id="APCOper_T">
+      <BDA name="ctlVal" bType="Struct" type="AnalogueValue_T"/>
+      <BDA name="origin" bType="Struct" type="Originator_T"/>
+      <BDA name="ctlNum" bType="INT8U"/>
+      <BDA name="T" bType="Timestamp"/>
+      <BDA name="Test" bType="BOOLEAN"/>
+      <BDA name="Check" bType="Check"/>
+    </DAType>
+    <DAType id="APCCancel_T">
+      <BDA name="ctlVal" bType="Struct" type="AnalogueValue_T"/>
+      <BDA name="origin" bType="Struct" type="Originator_T"/>
+      <BDA name="ctlNum" bType="INT8U"/>
+      <BDA name="T" bType="Timestamp"/>
+      <BDA name="Test" bType="BOOLEAN"/>
+    </DAType>
+    <DAType id="Originator_T"><BDA name="orCat" bType="Enum" type="OrCat_E"/><BDA name="orIdent" bType="Octet64"/></DAType>
+    <EnumType id="Beh_E">
+      <EnumVal ord="1">on</EnumVal><EnumVal ord="2">blocked</EnumVal><EnumVal ord="3">test</EnumVal>
+      <EnumVal ord="4">test/blocked</EnumVal><EnumVal ord="5">off</EnumVal>
+    </EnumType>
+    <EnumType id="CtlModel_E">
+      <EnumVal ord="0">status-only</EnumVal><EnumVal ord="1">direct-with-normal-security</EnumVal>
+      <EnumVal ord="2">sbo-with-normal-security</EnumVal><EnumVal ord="3">direct-with-enhanced-security</EnumVal>
+      <EnumVal ord="4">sbo-with-enhanced-security</EnumVal>
+    </EnumType>
+    <EnumType id="OrCat_E">
+      <EnumVal ord="0">not-supported</EnumVal><EnumVal ord="1">bay-control</EnumVal><EnumVal ord="2">station-control</EnumVal>
+      <EnumVal ord="3">remote-control</EnumVal><EnumVal ord="4">automatic-bay</EnumVal><EnumVal ord="5">automatic-station</EnumVal>
+      <EnumVal ord="6">automatic-remote</EnumVal><EnumVal ord="7">maintenance</EnumVal><EnumVal ord="8">process</EnumVal>
+    </EnumType>
+  </DataTypeTemplates>
+</SCL>
