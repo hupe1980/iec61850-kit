@@ -181,6 +181,11 @@ impl fmt::Display for Error {
                 Some(id) => write!(f, "the peer rejected invoke {id}: reason {reason_tag}/{code}"),
                 None => write!(f, "the peer rejected the PDU: reason {reason_tag}/{code}"),
             },
+            #[cfg(feature = "mms")]
+            Error::ControlRejected { add_cause } => {
+                write!(f, "control rejected: {:?} (AddCause {add_cause})", crate::proto::mms::control::AddCause::from_code(*add_cause))
+            }
+            #[cfg(not(feature = "mms"))]
             Error::ControlRejected { add_cause } => write!(f, "control rejected, AddCause {add_cause}"),
         }
     }

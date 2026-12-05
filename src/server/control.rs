@@ -146,12 +146,15 @@ impl Default for Controls {
 
 impl Controls {
     /// A control layer with no application hook: every command is accepted and applied to the
-    /// object's `stVal`, which is what a simulator wants and what a device replaces.
+    /// object's `stVal` or `mxVal`, which is what a simulator wants and what a device replaces.
     pub fn new() -> Controls {
         Controls::default()
     }
 
     /// Ask `hook` before every select, operate and cancel.
+    ///
+    /// The hook runs while the server holds its model. It must not call back into the server;
+    /// send the event to another thread that commits the process's response with `txn()`.
     pub fn on_control(&mut self, hook: ControlHook) {
         self.hook = Some(hook);
     }
@@ -512,21 +515,28 @@ fn model_of(ied: &Ied, object: &str) -> Option<ControlModel> {
 
 /// Apply a command to the model: the value becomes the object's status, stamped now.
 ///
-/// This is the default a simulator wants and a device replaces with a
-/// [`ControlHook`] that drives the switchgear and lets the process report the position back.
-/// Writing the status here rather than in the hook is what makes `ied sim` a working IED with
-/// no code at all.
+/// The status is `ST$…$stVal` for a status-carrying control (`SPC`, `DPC`, `INC`, …) and
+/// `MX$…$mxVal` for an analogue setpoint (`APC`, `BAC`). This is the default a simulator
+/// wants and a device replaces with a [`ControlHook`] that drives the process and lets it
+/// report back. Writing the status here rather than in the hook is what makes `ied sim` a
+/// working IED with no code at all.
 fn apply(ied: &mut Ied, object: &str, request: &ControlRequest, wall: UtcTime) {
     let Some((domain, item)) = object.split_once('/') else { return };
     let Some((ln, rest)) = item.split_once('$') else { return };
     let Some(path) = rest.strip_prefix("CO$") else { return };
-    let status = alloc::format!("{domain}/{ln}$ST${path}$stVal");
-    // The status attribute may be a different shape from `ctlVal` — a `DPC` selects a
-    // `Dbpos` and reports one, an `SPC` a boolean — so the write goes through the same type
-    // check every other write does and is simply dropped when it does not fit.
-    let _ = ied.write_leaf(&status, request.ctl_val.clone());
-    let _ = ied.write_leaf(&alloc::format!("{domain}/{ln}$ST${path}$t"), Value::UtcTime(wall));
-    let _ = Fc::CO;
+    for (fc, attribute) in [(Fc::ST, "stVal"), (Fc::MX, "mxVal")] {
+        let status = alloc::format!("{domain}/{ln}${fc}${path}${attribute}");
+        if ied.node_at(&status).is_none() {
+            continue;
+        }
+        // The status may be a different shape from `ctlVal` — a `DPC` selects a `Dbpos` and
+        // reports one, an `SPC` a boolean — so the write goes through the same type check
+        // every other write does and is simply dropped when it does not fit.
+        if ied.write(&status, request.ctl_val.clone()).is_ok() {
+            let _ = ied.write_leaf(&alloc::format!("{domain}/{ln}${fc}${path}$t"), Value::UtcTime(wall));
+        }
+        return;
+    }
 }
 
 /// A positive `CommandTermination`: an `InformationReport` naming only the object's `Oper`,

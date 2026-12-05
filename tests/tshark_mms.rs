@@ -10,9 +10,6 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iec61850_kit::Fc;
@@ -27,48 +24,7 @@ use iec61850_kit::server::{DirectoryStore, Ied, Server, ServerHandle};
 /// block, a log and four setting groups.
 const RELAY: &str = include_str!("fixtures/relay.icd");
 
-/// Everything one association exchanged, in wire order.
-type Recording = Arc<Mutex<Vec<(bool, Vec<u8>)>>>;
-
-/// A TCP relay in front of `target` that records every byte in both directions.
-///
-/// A capture is what the oracle needs and there is no hook inside the socket; a proxy keeps
-/// the client and the server exactly as they ship.
-fn recording_proxy(target: String) -> (String, Recording) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
-    let addr = listener.local_addr().expect("addr").to_string();
-    let log: Recording = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&log);
-    std::thread::spawn(move || {
-        let Ok((client, _)) = listener.accept() else { return };
-        let Ok(server) = TcpStream::connect(&target) else { return };
-        let up = copy(client.try_clone().expect("clone"), server.try_clone().expect("clone"), true, Arc::clone(&sink));
-        let down = copy(server, client, false, sink);
-        let _ = up.join();
-        let _ = down.join();
-    });
-    (addr, log)
-}
-
-fn copy(mut from: TcpStream, mut to: TcpStream, to_server: bool, log: Recording) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match from.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if let Ok(mut l) = log.lock() {
-                        l.push((to_server, buf[..n].to_vec()));
-                    }
-                    if to.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = to.shutdown(std::net::Shutdown::Both);
-    })
-}
+use common::{Recording, dissect, recording_proxy};
 
 /// Start the server, put a file store behind it and return the proxy's address.
 fn spawn() -> (String, Recording, ServerHandle, std::path::PathBuf) {
@@ -86,22 +42,6 @@ fn spawn() -> (String, Recording, ServerHandle, std::path::PathBuf) {
     });
     let (proxy, log) = recording_proxy(addr);
     (proxy, log, handle, files)
-}
-
-/// Dissect a recorded association and return `tshark -T json`.
-///
-/// The capture is named after the caller, not just the process: `cargo test` runs the tests in
-/// this file on threads of **one** process, so a shared file name is two tests dissecting each
-/// other's bytes — which looks exactly like an encoding defect and is not one.
-fn dissect(name: &str, packets: &[(bool, Vec<u8>)]) -> String {
-    let tshark = common::tshark().expect("tshark present");
-    let dir = std::env::temp_dir().join(format!("iec61850-kit-mms-oracle-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let pcap = dir.join(format!("{name}.pcap"));
-    common::write_pcap_tcp(&pcap, packets);
-    let out = std::process::Command::new(tshark).args(["-r"]).arg(&pcap).args(["-T", "json"]).output().expect("run tshark");
-    assert!(out.status.success(), "tshark failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// One association exercising every service the server implements, dissected by Wireshark.

@@ -266,9 +266,13 @@ impl<L> Server<L> {
 
     /// Ask `hook` before every select, operate and cancel.
     ///
-    /// Without one every command is accepted and applied to the object's status, which is
-    /// what a simulator wants; a device installs a hook that drives the switchgear and
-    /// refuses with the `AddCause` that says why.
+    /// Without one every command is accepted and applied to the object's status (`stVal`, or
+    /// `mxVal` for an analogue setpoint), which is what a simulator wants; a device installs a
+    /// hook that drives the process and refuses with the `AddCause` that says why.
+    ///
+    /// The hook runs while the server holds its model, so it must not call the
+    /// [`ServerHandle`]: that deadlocks. Send the accepted command to another thread and commit
+    /// the process's response there with [`ServerHandle::txn`].
     pub fn on_control(&mut self, hook: super::control::ControlHook) {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.on_control(hook);
     }
@@ -447,7 +451,7 @@ impl ServerHandle {
         let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::with_capacity(writes.len());
         for (reference, value) in writes {
-            out.push(guard.acsi.ied.write_leaf(&reference, value));
+            out.push(guard.acsi.ied.write(&reference, value));
         }
         publish(&mut guard, Instant(now_nanos()));
         out
@@ -498,6 +502,8 @@ pub struct Txn<'a> {
 
 impl Txn<'_> {
     /// Stage a write of a data attribute, by full MMS reference.
+    ///
+    /// A structure is written whole: `set("…$MX$W$mag", Value::analogue(2.0e6))`.
     pub fn set(&mut self, reference: &str, value: Value) -> &mut Self {
         self.writes.push((String::from(reference), value));
         self

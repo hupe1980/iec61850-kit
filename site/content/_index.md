@@ -25,6 +25,10 @@ q = "How is interoperability tested?"
 a = "CI checks vendor captures, Wireshark dissection, and exchanges with libiec61850, IEC61850bean and csp0924’s Rust crates. The library has no IEC conformance certificate."
 
 [[extra.faq]]
+q = "Does it support IEC 61400-25 wind turbines?"
+a = "Yes. IEC 61400-25-4 maps the wind power plant model onto MMS, so the server serves a wind farm from its SCL file. The `wind_farm` example has three turbines and a plant controller, curtailed by a `WAPC` active-power setpoint."
+
+[[extra.faq]]
 q = "What security features are available?"
 a = "GOOSE subscribers check for replay. MMS supports ACSE passwords and application-managed TLS. Your TLS provider handles certificates and peer verification."
 +++
@@ -71,6 +75,22 @@ feature. [CLI reference](@/docs/cli.md)
 Browse logical devices, read measurements, receive reports and read fixed-start daily FSCH
 schedules. Use the blocking MMS client or drive a tariff read on an existing async association.
 [MMS guide](@/docs/mms.md) · [Tariff schedules](@/docs/mms.md#daily-grid-tariffs)
+
+</div>
+</section>
+
+<section class="band">
+<div class="wrap">
+
+## Serve a wind farm
+
+IEC 61400-25 wind turbines speak the same MMS. Serve three turbines and a plant controller from
+one SCL file and curtail them with an active-power setpoint.
+[Wind farms](@/docs/server.md#wind-farms-iec-61400-25)
+
+```sh
+cargo run --example wind_farm
+```
 
 </div>
 </section>

@@ -2,7 +2,8 @@
 //!
 //! GOOSE and Sampled Values carry protection signals and measurements over Ethernet.
 //! The MMS [client] and [server] provide station-bus services over TCP or an
-//! application-owned stream. The server loads its data model from SCL.
+//! application-owned stream. The server loads its data model from SCL, including IEC 61400-25
+//! wind farms, which map onto the same MMS.
 //!
 //! # The shape of it
 //!

@@ -877,3 +877,15 @@ fn sim_refuses_a_file_store_that_would_expose_its_own_files() {
     assert!(!log.exists(), "refused before anything is opened");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn an_analogue_setpoint_is_operated_from_the_shell() {
+    let ied = iec61850_kit::server::Ied::from_scl(include_str!("../examples/wind_farm/farm.icd"), Some("WPP")).unwrap();
+    let server = iec61850_kit::server::Server::bind("127.0.0.1:0", ied).unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || server.run());
+    let o = run(&["mms", "control", &addr, "WPPPLANT/WAPC1.WSpt", "6000000", "--type", "analogue"]);
+    assert!(o.ok, "{}", o.stderr);
+    let read = run(&["mms", "read", &addr, "WPPPLANT/WAPC1.WSpt.mxVal.f", "--fc", "MX"]);
+    assert!(read.stdout.contains("= 6000000"), "{}", read.stdout);
+}

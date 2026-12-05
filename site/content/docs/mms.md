@@ -416,7 +416,7 @@ A negative answer to an enhanced-security control arrives later, unsolicited, as
 
 ```bash
 $ ied mms control 10.0.0.5 IED1LD0/CSWI1.Pos true --model sbo-enhanced
-ied: IED1LD0/CSWI1.Pos: refused — BlockedByInterlocking (AddCause 10)
+ied: IED1LD0/CSWI1.Pos: control rejected: BlockedByInterlocking (AddCause 10)
 ```
 
 ## Files

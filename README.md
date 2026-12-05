@@ -45,6 +45,7 @@ from a checkout.
 |---|---|
 | Publish or subscribe over Ethernet or capture files | [GOOSE](https://hupe1980.github.io/iec61850-kit/docs/goose/) · [Sampled Values](https://hupe1980.github.io/iec61850-kit/docs/sampled-values/) |
 | Browse data, receive reports, operate controls, transfer files, query logs or select setting groups | [MMS client](https://hupe1980.github.io/iec61850-kit/docs/mms/) · [Server](https://hupe1980.github.io/iec61850-kit/docs/server/) |
+| Serve a wind farm (IEC 61400-25) and curtail it with an active-power setpoint | [Wind farms](https://hupe1980.github.io/iec61850-kit/docs/server/#wind-farms-iec-61400-25) |
 | Read daily FSCH tariffs on a blocking or async MMS association | [Tariff schedules](https://hupe1980.github.io/iec61850-kit/docs/mms/#daily-grid-tariffs) |
 | Load, validate or edit ICD, CID and SCD files while preserving formatting | [SCL](https://hupe1980.github.io/iec61850-kit/docs/scl/) |
 | Simulate an IED or inspect a capture from the shell | [CLI reference](https://hupe1980.github.io/iec61850-kit/docs/cli/) |

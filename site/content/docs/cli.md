@@ -351,7 +351,7 @@ A refused control is an error with a name and a non-zero exit:
 
 ```bash
 $ ied mms control 10.0.0.5 IED1LD0/CSWI1.Pos true --model sbo-enhanced
-ied: IED1LD0/CSWI1.Pos: refused — BlockedByInterlocking (AddCause 10)
+ied: IED1LD0/CSWI1.Pos: control rejected: BlockedByInterlocking (AddCause 10)
 ```
 
 `--scd` takes the OSI selectors and AP-title from the engineering file; with a host of `-`, the
@@ -369,7 +369,7 @@ because a conforming server refuses writes to `ST` and `MX` (IEC 61850-7-2 §5.7
 | Option | Default | Meaning |
 |---|---|---|
 | `--fc` | `ST` for reads | Functional constraint of a dotted reference |
-| `--type` | `bool` | How `write` encodes the value: `bool`, `int`, `uint`, `float`, `string` |
+| `--type` | `bool` | How `write` and `control` encode the value: `bool`, `int`, `uint`, `float`, `analogue` (an `AnalogueValue`, as a setpoint's `ctlVal` or a `mag`), `string` |
 | `--password` | — | IEC 61850-8-1 ACSE password |
 | `--timeout` | 30 s | How long to wait for an answer |
 | `--seconds` | 30 | How long `report` listens |

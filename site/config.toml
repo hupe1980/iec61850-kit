@@ -38,7 +38,7 @@ crate = "https://crates.io/crates/iec61850-kit"
 api_docs = "https://docs.rs/iec61850-kit"
 license = "MIT OR Apache-2.0"
 # Keywords carried into <meta name="keywords"> and the JSON-LD description.
-keywords = "IEC 61850, IEC 61850 Rust, GOOSE, Sampled Values, SV, 9-2LE, IEC 61869-9, MMS, IEC 61850-8-1, ACSI, MMS client, MMS server, IED simulator, reporting, SCL, ICD, CID, SCD, substation automation, process bus, station bus, merging unit, digital substation, Rust, IEC 62351, power utility automation"
+keywords = "IEC 61850, IEC 61850 Rust, GOOSE, Sampled Values, SV, 9-2LE, IEC 61869-9, MMS, IEC 61850-8-1, ACSI, MMS client, MMS server, IED simulator, reporting, SCL, ICD, CID, SCD, substation automation, process bus, station bus, merging unit, digital substation, Rust, IEC 62351, IEC 61400-25, wind farm, wind turbine SCADA, power utility automation"
 
 # Header navigation.
 [[extra.nav]]

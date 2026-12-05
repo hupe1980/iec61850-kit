@@ -292,6 +292,47 @@ impl Ied {
         }
     }
 
+    /// Write a leaf or a whole structure at a full MMS reference.
+    ///
+    /// A structure is written component by component in model order, so writing a whole
+    /// `mag` and writing its `mag$f` reach the same leaf. A structure with the wrong number of
+    /// members is `type-inconsistent` and writes nothing; each leaf obeys [`Ied::write_leaf`].
+    pub fn write(&mut self, reference: &str, value: Value) -> core::result::Result<(), i64> {
+        let Some(node) = self.node_at(reference) else { return Err(DATA_ACCESS_NON_EXISTENT) };
+        match node.kind {
+            VarKind::Leaf(_) => self.write_leaf(reference, value),
+            VarKind::Array(_) => Err(DATA_ACCESS_NON_EXISTENT),
+            VarKind::Structure => {
+                let Value::Structure(members) = value else { return Err(DATA_ACCESS_TYPE_INCONSISTENT) };
+                if members.len() != node.children.len() {
+                    return Err(DATA_ACCESS_TYPE_INCONSISTENT);
+                }
+                let paths: Vec<String> = node.children.iter().map(|c| alloc::format!("{reference}{}{}", tree::SEP, c.name)).collect();
+                // Checked before anything is written, so a refused member leaves no half-write.
+                if !paths.iter().zip(&members).all(|(p, m)| self.fits(p, m)) {
+                    return Err(DATA_ACCESS_TYPE_INCONSISTENT);
+                }
+                for (path, member) in paths.iter().zip(members) {
+                    self.write(path, member)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `value` has the shape the variable at `reference` was engineered with.
+    fn fits(&self, reference: &str, value: &Value) -> bool {
+        let Some(node) = self.node_at(reference) else { return false };
+        match (&node.kind, value) {
+            (VarKind::Leaf(btype), v) => accepts(btype, v),
+            (VarKind::Structure, Value::Structure(members)) => {
+                members.len() == node.children.len()
+                    && node.children.iter().zip(members).all(|(c, m)| self.fits(&alloc::format!("{reference}{}{}", tree::SEP, c.name), m))
+            }
+            _ => false,
+        }
+    }
+
     /// Write a value at a full MMS reference without any ACSI behaviour.
     ///
     /// The value must match the leaf's basic type: a server that accepts an integer where a

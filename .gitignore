@@ -58,3 +58,6 @@ CONCEPT.md
 
 # Zola build output
 /site/public/
+
+# Feedback to other projects (the umbrella, external crates): working notes, never published.
+/FEEDBACK_*.md

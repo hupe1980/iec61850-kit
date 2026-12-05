@@ -1,11 +1,11 @@
 [package]
 name = "iec61850-kit"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
-description = "IEC 61850 in Rust: GOOSE and Sampled Values on capture files and live interfaces, an MMS client and server over the full OSI stack, and SCL loading and editing. Panic-free, sans-IO, no_std-capable."
+description = "IEC 61850 in Rust: GOOSE and Sampled Values, an MMS client and server (also for IEC 61400-25 wind farms), and SCL loading and editing. Panic-free, sans-IO, no_std-capable."
 repository = "https://github.com/hupe1980/iec61850-kit"
 keywords = ["iec61850", "goose", "sampled-values", "mms", "substation"]
 categories = ["network-programming", "embedded", "no-std"]
@@ -136,6 +136,11 @@ path = "tests/tshark_oracle.rs"
 required-features = ["goose", "sv", "pcap"]
 
 [[test]]
+name = "wind_farm"
+path = "tests/wind_farm.rs"
+required-features = ["client", "server"]
+
+[[test]]
 name = "tshark_mms"
 path = "tests/tshark_mms.rs"
 required-features = ["client", "server"]
@@ -208,6 +213,10 @@ required-features = ["scl", "sv", "mms"]
 
 [[example]]
 name = "server_from_scl"
+required-features = ["client", "server"]
+
+[[example]]
+name = "wind_farm"
 required-features = ["client", "server"]
 
 [[example]]
