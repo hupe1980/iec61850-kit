@@ -8,7 +8,7 @@
 //! **Running it** needs Docker and nothing else: each peer is an image built from its Dockerfile
 //! under `tests/interop/` on first use and cached after that. Without Docker every test skips
 //! by name; `IEC61850_REQUIRE_INTEROP=1`, which CI sets, makes that a failure. Disagreements
-//! found here, and whose they were, are in `tests/interop/PEERS.md`.
+//! that remain, and how the tests cope, are in `tests/interop/PEERS.md`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -17,7 +17,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{HOST, docker, exec, read_file, retry, sh};
+use harness::{HOST, IED, docker, exec, listen_while, read_file, retry, sh};
 use iec61850_kit::Fc;
 use iec61850_kit::client::{Client, ControlModel, RcbSettings, TrgOps};
 use iec61850_kit::proto::data::{Typed, Value};
@@ -109,7 +109,9 @@ fn libiec61850_takes_reports_from_this_server() {
     }
     let peer = harness::client_container(LIB);
     let (port, _handle, _joined) = serve(&read_file(&peer, "examples/server_example_threadless/simpleIO_direct_control.cid"));
-    let (out, _, _) = exec(&peer, &["timeout", "120", "examples/iec61850_client_example1/client_example1", HOST, &port.to_string()]);
+    // Their client does all of this in its first seconds and then sleeps for a minute. It asks
+    // for an integrity report every five seconds, so fifteen see at least two.
+    let (out, _, _) = exec(&peer, &["timeout", "15", "stdbuf", "-oL", "examples/iec61850_client_example1/client_example1", HOST, &port.to_string()]);
     assert!(out.contains("Connected"), "their client did not associate: {out}");
     assert!(out.contains("received report for simpleIOGenericIO/LLN0.RP.EventsRCB01"), "no report arrived: {out}");
     assert!(out.contains("included for reason 16"), "the general interrogation was not reported as one: {out}");
@@ -178,7 +180,7 @@ fn this_client_drives_a_libiec61850_server() {
     assert_eq!(spec.component_names(), ["mag", "q", "t"], "{spec:?}");
     let sets = c.data_set_directory("simpleIOGenericIO").expect("GetDataSetDirectory");
     assert!(sets.iter().any(|s| s == "LLN0$Events"), "{sets:?}");
-    let members = c.data_set_members("simpleIOGenericIO", "LLN0$Events").expect("members");
+    let members = c.data_set_members("simpleIOGenericIO/LLN0$Events").expect("members");
     assert!(!members.is_empty(), "{members:?}");
     let rcb = c
         .enable_rcb("simpleIOGenericIO/LLN0$RP$EventsRCB01", Fc::RP, &RcbSettings::new().with_useful_fields().with_trg_ops(TrgOps::EVENTS))
@@ -333,25 +335,6 @@ fn bus(test: &str, ied_files: &[(&str, &str)]) -> Bus {
     let ied = harness::ied_container(&net, ied_files);
     Bus { lib, ied, _net: net }
 }
-
-/// Run `listener` in one container and, once it is listening, `talker` in the other; returns the
-/// listener's standard output.
-fn listen_while(
-    listen_in: &testcontainers::Container<testcontainers::GenericImage>,
-    listener: &str,
-    talk_in: &testcontainers::Container<testcontainers::GenericImage>,
-    talker: &str,
-) -> (String, String) {
-    std::thread::scope(|s| {
-        let heard = s.spawn(|| sh(listen_in, listener));
-        std::thread::sleep(Duration::from_millis(1500));
-        let (said, err, _) = sh(talk_in, talker);
-        let (out, lerr, _) = heard.join().unwrap();
-        (format!("{out}{lerr}"), format!("{said}{err}"))
-    })
-}
-
-const IED: &str = "/target/debug/ied";
 
 /// **Their publisher, our subscriber**: libiec61850's GOOSE publisher example, read by this crate's
 /// subscriber state machine on a live interface.

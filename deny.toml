@@ -1,0 +1,28 @@
+# `cargo deny check`: advisories, licences, bans and sources.
+#
+# The crate's own dependencies are few and all optional: roxmltree, redb, rawether, and hmac
+# with sha2.
+# Everything else in the lock file comes from the tests (testcontainers, tokio, rustls). It
+# runs in CI, so advisories, bans and sources cover it too; cargo-deny checks licences for
+# what ships.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.9
+
+[bans]
+# The test tree is not ours to deduplicate.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

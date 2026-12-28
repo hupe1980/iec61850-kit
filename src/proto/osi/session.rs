@@ -235,7 +235,14 @@ impl<'a> Spdu<'a> {
             SI_REFUSE => {
                 let (mut reason, mut user_data): (Option<u8>, &[u8]) = (None, &[]);
                 for_each_parameter(body, PARAMETER_GROUPS, &mut |code, value| match code {
-                    PI_REASON_CODE => reason = value.first().copied(),
+                    // Reason 2, "rejected by the called user", carries the user's data behind
+                    // the code, in this same parameter (X.225 §8.3.5.10).
+                    PI_REASON_CODE => {
+                        reason = value.first().copied();
+                        if let Some((2, rest)) = value.split_first().map(|(c, r)| (*c, r)) {
+                            user_data = rest;
+                        }
+                    }
                     PI_USER_DATA | PI_EXTENDED_USER_DATA => user_data = value,
                     _ => {}
                 })?;
@@ -318,6 +325,19 @@ impl<'a> Spdu<'a> {
             }
             Spdu::Refuse { reason, user_data } => {
                 let mut body = Vec::new();
+                if *reason == Some(2) {
+                    if user_data.len() > MAX_USER_DATA {
+                        return Err(Error::Encode("a REFUSE SPDU carries at most 512 octets of user data"));
+                    }
+                    body.push(PI_REASON_CODE);
+                    write_li(user_data.len() + 1, &mut body)?;
+                    body.push(2);
+                    body.extend_from_slice(user_data);
+                    out.push(SI_REFUSE);
+                    write_li(body.len(), out)?;
+                    out.extend_from_slice(&body);
+                    return Ok(());
+                }
                 if let Some(r) = reason {
                     body.extend_from_slice(&[PI_REASON_CODE, 1, *r]);
                 }

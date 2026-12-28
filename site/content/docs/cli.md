@@ -1,7 +1,10 @@
 +++
-title = "Command line"
-description = "The ied command line: generate a virtual merging unit, monitor sampled values, decode GOOSE and MMS, browse, read, report and control against a live MMS server, summarise a capture, and validate SCL files."
+title = "The ied command line for IEC 61850"
+description = "Simulate an IED or a merging unit, inspect GOOSE, Sampled Values and MMS captures, talk to an MMS server, and validate SCL files from a shell."
 weight = 60
+
+[extra]
+nav_title = "Command line"
 +++
 
 ```bash
@@ -15,6 +18,42 @@ Each release also has the binaries for Linux (glibc and musl), macOS and Windows
 One binary, `ied`, with subcommands. The process-bus subcommands read and write **capture
 files** — no interface, no privileges — and, with `--iface`, a **live interface**. The `mms`
 subcommands and `sim` use TCP. Every subcommand answers `--help` with its own usage.
+
+## In a script
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | Refused, failed or not reachable — or a check found something |
+| 2 | The command line is wrong; standard error names what is missing and shows that command's usage |
+
+`--json` prints [JSON Lines](https://jsonlines.org) instead of text for `goose sniff`,
+`sv monitor`, `mms browse`, `mms read`, `mms report` and `scl validate`. Each line is an object
+with a `type`; diagnostics go to standard error and the exit codes stay the same.
+
+```bash
+$ ied mms read 10.0.0.5 IED1LD0/MMXU1.TotW.mag.f --fc MX --json
+{"type":"value","reference":"IED1LD0/MMXU1.TotW.mag.f","fc":"MX","value_type":"float32","value":1234.5}
+
+$ ied scl validate bay.scd --json | jq -r 'select(.severity == "error") | .code' | sort | uniq -c
+      3 UnresolvedSubscription
+
+$ ied goose sniff bay.pcap --json | jq 'select(.type == "event")'
+```
+
+| Command | `type` of its lines |
+|---|---|
+| `goose sniff` | `frame`, `malformed`, `event`, `stream`, `summary` |
+| `sv monitor` | `event`, `stream`, `summary` |
+| `mms browse` | `logical-device`, `variable`, `data-set`, `summary` |
+| `mms read` | `value` |
+| `mms report` | `report`, `command-termination`, `other-report`, `summary` |
+| `scl validate` | `finding`, `summary` |
+
+A field without a value is left out. Bit strings are text (`"0110"`), octet strings hex, times
+ISO 8601, structures and arrays JSON arrays in the order MMS sends them; a float JSON cannot
+write (NaN, infinity) is `null`. An event's `detail` is for people and may change between
+releases; `event` is its name.
 
 ## Live interfaces
 
@@ -39,6 +78,10 @@ the IEC range, for a publisher engineered outside it; `--promiscuous` is for por
 `goose publish` sends one control block from the file: `--value` gives one value per data-set
 member (default: the file's), `--duration` how long to keep the retransmission curve going
 (default 10 s), `--ied` the publisher when the file holds several.
+
+`mu --iface` starts at the top of a second, where `smpCnt` 0 belongs, and stamps its frames with
+the real time. It claims `smpSynch` none unless `--synch` says otherwise, because nothing here
+knows whether the machine's clock follows a grandmaster.
 
 The capability is dropped as soon as the interface is open. On Linux the sockets use a
 TPACKET_V3 ring, kernel timestamps and, with `--launch-time`, `SO_TXTIME`; on macOS they use
@@ -65,6 +108,7 @@ ied mu stream.pcap --profile f4800s2 --frames 2000
 | `--amplitude` | 100000 | Peak of the synthetic sinusoid, in raw units |
 | `--gm` | — | Publish `gmIdentity`: eight octets as 16 hex digits |
 | `--refr-tm` | off | Publish `refrTm` on every ASDU |
+| `--synch` | `global`; `none` with `--iface` | What `smpSynch` claims: `none`, `local` or `global` |
 
 The waveform is three phases 120° apart, currents a tenth of the voltages. The 9-2LE profiles
 count samples per cycle, so `le80-60` implies 60 Hz and `le80-50` 50 Hz; the IEC 61869-9
@@ -80,8 +124,10 @@ svID=MU01 appid=0x4000 dst=01-0C-CD-04-00-00 confRev=1 smpCnt wraps at 4800 (smp
 
 It runs the library's own subscriber state machine over the capture. Per stream: frames,
 ASDUs per frame, the last sample counter, the synchronisation state, `gaps` (discontinuities)
-and `samples lost` (the samples inside them). Sync and grandmaster changes are listed
-underneath as timestamped events.
+and `samples lost` (the samples inside them). Duplicate, late and rejected ASDUs get a line of
+their own when there are any. Sync and grandmaster changes are listed underneath as timestamped
+events: the first twenty, and a count of the rest. Frames that claim to be sampled values and do
+not parse are counted as malformed.
 
 Gaps are counted modulo the value `smpCnt` wraps at, and the line says where that came from:
 `smpRate` when the stream advertises it, `observed` when it does not (9-2LE sends no `smpRate`,
@@ -141,7 +187,8 @@ where it happened:
   last deltas: stDiff=1 sqDiff=0 arrival=0.001ms t=0.000ms sinceChange=0.001ms
 ```
 
-The closing per-stream block is the counters plus five delta features — see
+A frame that claims to be GOOSE and does not parse is printed as `malformed GOOSE` with the
+reason, and counted in the last line. The closing per-stream block is the counters plus five delta features — see
 [GOOSE](@/docs/goose.md#counters-and-the-numbers-an-ids-wants). A stream that lost state
 changes while live gets an extra line saying how many.
 
@@ -165,7 +212,9 @@ $ ied mms sniff station.pcap
 23 request(s), 23 response(s), 115 report(s), 823 value(s)
 ```
 
-The arrow is the direction relative to port 102. Only the first twenty report lines are
+The arrow is the direction relative to port 102; other TCP traffic is ignored. Each connection
+is followed by its sequence numbers, so interleaved clients and retransmissions decode, and
+segments the capture is missing are counted at the end rather than read across. Only the first twenty report lines are
 printed; the summary counts all. A PDU that does not decode is counted and named — see
 [MMS](@/docs/mms.md) for what is modelled.
 
@@ -347,7 +396,7 @@ IED1LD0/LLN0$SP$SGCB
   reports. Without `--rcb` it only listens.
 - `browse` follows `moreFollows` paging to the end.
 
-A refused control is an error with a name and a non-zero exit:
+A refused control is an error with a name and exit code 1:
 
 ```bash
 $ ied mms control 10.0.0.5 IED1LD0/CSWI1.Pos true --model sbo-enhanced
@@ -374,7 +423,7 @@ because a conforming server refuses writes to `ST` and `MX` (IEC 61850-7-2 §5.7
 | `--timeout` | 30 s | How long to wait for an answer |
 | `--seconds` | 30 | How long `report` listens |
 | `--rcb`, `--buffered`, `--data-set`, `--intg-pd`, `--gi` | — | `report`: block to enable, BR, data set, integrity period, general interrogation |
-| `--model` | read from the server | `direct`, `sbo`, `direct-enhanced`, `sbo-enhanced` |
+| `--model` | from `--scd`, else read from the server | `direct`, `sbo`, `direct-enhanced`, `sbo-enhanced` |
 | `--orcat`, `--orident` | `3`, `ied` | Originator category and identifier |
 | `--synchro`, `--interlock`, `--test` | off | Control check and test flags |
 | `--max-size` | 16 MiB | Largest file `get` reads |
@@ -451,11 +500,13 @@ bay.scd: SCL 2007B4, 3 IED(s)
 | `ObjectReferenceTooLong` | Longer than the edition allows (`--edition 1` is stricter than `2.1`) |
 | `RetransmissionTimes` | `MinTime` at or above `MaxTime`, or absent (warning) |
 | `SampleRate` | A `nofASDU` or `smpRate` that cannot describe a publishable stream, or a sampled-value data set with no fixed-width layout |
+| `DuplicateIed` | Two `IED` elements of one name: every reference to it is ambiguous |
+| `UnsupportedOption` | `fixedOffs`, or an `SmvOpts` field the application has to supply: the stream goes out without it (warning) |
 | `VlanPriority` | Below 4: it will not get a trip through a loaded switch (warning) |
 | `UnresolvedSubscription` | An `ExtRef` bound to something this file does not resolve |
 
-Every finding has a stable code and a severity. The command exits non-zero on any error, and
-on warnings with `--strict`.
+Every finding has a stable code and a severity. The command exits with 1 on any error, and on
+warnings with `--strict`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -487,7 +538,7 @@ Each `Inputs/ExtRef` is resolved against the publisher's control block and `Comm
 address and grouped by control block, with the internal address in brackets. A binding without
 `srcCBName` is resolved by finding which of the publisher's data sets carries the signal and
 which control block publishes it. Bindings that resolve to nothing are listed as `unresolved`
-and the command exits non-zero.
+and the command exits with 1.
 
 `supervision:` lists which `LGOS`/`LSVS` watches which control block (`GoCBRef`/`SvCBRef`);
 one that names nothing, or a block this IED does not subscribe to (`[not subscribed]`), is
@@ -550,5 +601,3 @@ ied sv monitor /tmp/s.pcap                           # decode
 ied sv monitor /tmp/s.pcap --scd bay.scd             # …and name every channel from the SCD
 tshark -r /tmp/s.pcap -Y sv                          # and have Wireshark judge it
 ```
-
-CI runs this loop on every push.

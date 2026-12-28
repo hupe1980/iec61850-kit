@@ -49,7 +49,7 @@ pub enum Error {
         code: i64,
     },
     /// One value of a `Read` or `Write` failed with an MMS `DataAccessError`: 10 is
-    /// object-non-existent, 3 object-access-denied, 11 object-access-unsupported.
+    /// object-non-existent, 3 object-access-denied, 9 object-access-unsupported.
     DataAccess(i64),
     /// The peer **rejected** the PDU rather than failing the service: an unrecognised
     /// service, an invoke identifier it cannot use, more requests outstanding than were

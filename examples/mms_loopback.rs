@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         for set in c.data_set_directory(&ld)? {
             println!("  data set {set}");
-            for member in c.data_set_members(&ld, &set)? {
+            for member in c.data_set_members(&format!("{ld}/{set}"))? {
                 println!("    {member}");
             }
         }

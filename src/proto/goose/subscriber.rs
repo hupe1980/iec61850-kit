@@ -42,6 +42,11 @@ pub struct SubscriberConfig {
     pub expected_conf_rev: Option<u32>,
     /// How the simulation bit is treated.
     pub simulation: SimulationMode,
+    /// The longest `timeAllowedtoLive` that is believed, in milliseconds; a longer one counts as
+    /// this. The field is the sender's claim, and while a state is live every lower `stNum` is a
+    /// replay — so without a ceiling one forged frame could shut the real publisher out for the
+    /// 49 days a `u32` can say. Keep it above the slowest engineered retransmission.
+    pub max_time_allowed_to_live_ms: u32,
     /// Decode limits.
     pub limits: Limits,
     /// Maximum events buffered for the application (see [`EventQueue`]).
@@ -50,9 +55,24 @@ pub struct SubscriberConfig {
 
 impl SubscriberConfig {
     /// A configuration for `key` with the defaults: adopt the first `confRev`, ignore
-    /// simulated frames, default limits, 64 buffered events.
+    /// simulated frames, believe a `timeAllowedtoLive` of up to two minutes, default limits, 64
+    /// buffered events.
     pub fn new(key: SubscriptionKey) -> Self {
-        SubscriberConfig { key, expected_conf_rev: None, simulation: SimulationMode::Off, limits: Limits::DEFAULT, event_capacity: 64 }
+        SubscriberConfig {
+            key,
+            expected_conf_rev: None,
+            simulation: SimulationMode::Off,
+            max_time_allowed_to_live_ms: 120_000,
+            limits: Limits::DEFAULT,
+            event_capacity: 64,
+        }
+    }
+
+    /// Believe a `timeAllowedtoLive` of at most this many milliseconds.
+    #[must_use]
+    pub fn with_max_time_allowed_to_live_ms(mut self, ms: u32) -> Self {
+        self.max_time_allowed_to_live_ms = ms;
+        self
     }
 
     /// Require this `confRev`.
@@ -164,6 +184,9 @@ pub struct SubscriberStats {
     pub simulation_dropped: u64,
     /// Frames dropped because `confRev` did not match.
     pub conf_rev_dropped: u64,
+    /// Accepted frames whose `timeAllowedtoLive` was above
+    /// [`SubscriberConfig::max_time_allowed_to_live_ms`] and was cut to it.
+    pub time_allowed_to_live_capped: u64,
     /// Times the subscription went stale.
     pub expiries: u64,
     /// Times the publisher started, or stopped, signalling `ndsCom`.
@@ -419,9 +442,13 @@ impl Subscriber {
         if !self.simulation_policy_admits(pdu.simulation) || !self.conf_rev_admits(pdu.conf_rev) {
             return;
         }
+        // The first simulated frame takes the stream over — but only once it has passed every
+        // check. Until then the real stream stays live, with its deadline.
+        let takeover = pdu.simulation && !self.simulation_active;
 
         let mut state_change = false;
-        match self.verdict(&pdu) {
+        // The real stream's counters must not make the first simulated frame look like a replay.
+        match if takeover { Verdict::New } else { self.verdict(&pdu) } {
             Verdict::Replay => {
                 self.reject(Invalid::Replay { st_num: pdu.st_num, sq_num: pdu.sq_num });
                 return;
@@ -431,6 +458,11 @@ impl Subscriber {
                     Ok(v) => v,
                     Err(e) => return self.reject(Invalid::Malformed(e)),
                 };
+                if takeover {
+                    self.simulation_active = true;
+                    self.forget_source();
+                    self.emit(SubscriberEvent::SimulationTakeover);
+                }
                 self.count_missed_states(pdu.st_num);
                 self.stats.state_changes = self.stats.state_changes.saturating_add(1);
                 state_change = true;
@@ -442,6 +474,7 @@ impl Subscriber {
             }
         }
         self.stats.accepted = self.stats.accepted.saturating_add(1);
+        self.conf_rev = Some(pdu.conf_rev);
         self.deltas = self.state.map(|last| FrameDeltas {
             st_diff: i64::from(pdu.st_num) - i64::from(last.st_num),
             sq_diff: i64::from(pdu.sq_num) - i64::from(last.sq_num),
@@ -452,13 +485,12 @@ impl Subscriber {
         if state_change {
             self.state_changed_at = Some(now);
         }
-        self.state = Some(Accepted {
-            st_num: pdu.st_num,
-            sq_num: pdu.sq_num,
-            arrived_at: now,
-            t: pdu.t,
-            expires_at: now.plus_millis(u64::from(pdu.time_allowed_to_live)),
-        });
+        let time_allowed_to_live = pdu.time_allowed_to_live.min(self.cfg.max_time_allowed_to_live_ms);
+        if time_allowed_to_live < pdu.time_allowed_to_live {
+            self.stats.time_allowed_to_live_capped = self.stats.time_allowed_to_live_capped.saturating_add(1);
+        }
+        self.state =
+            Some(Accepted { st_num: pdu.st_num, sq_num: pdu.sq_num, arrived_at: now, t: pdu.t, expires_at: now.plus_millis(u64::from(time_allowed_to_live)) });
         self.expired = false;
         if pdu.nds_com != self.nds_com {
             self.nds_com = pdu.nds_com;
@@ -536,16 +568,7 @@ impl Subscriber {
                 }
                 false
             }
-            (SimulationMode::Preferred, true) => {
-                if !self.simulation_active {
-                    self.simulation_active = true;
-                    // The simulated stream takes over; the real stream's counters must not
-                    // make the first simulated frame look like a replay.
-                    self.forget_source();
-                    self.emit(SubscriberEvent::SimulationTakeover);
-                }
-                true
-            }
+            (SimulationMode::Preferred, true) => true,
             (SimulationMode::Preferred, false) => {
                 if self.simulation_active {
                     self.stats.simulation_dropped = self.stats.simulation_dropped.saturating_add(1);
@@ -571,10 +594,8 @@ impl Subscriber {
                 }
                 false
             }
-            None => {
-                self.conf_rev = Some(conf_rev);
-                true
-            }
+            // Adopted once the frame has been accepted.
+            None => true,
         }
     }
 
@@ -969,5 +990,46 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!(s.stats().events_dropped, 45);
         assert_eq!(s.stats().state_changes, 49, "dropping events must not lose counters");
+    }
+
+    fn preferring() -> Subscriber {
+        Subscriber::new(SubscriberConfig::new(key()).with_conf_rev(1).with_simulation(SimulationMode::Preferred))
+    }
+
+    #[test]
+    fn a_rejected_simulated_frame_neither_takes_over_nor_stops_the_expiry() {
+        let undecodable = vec![Value::OctetString(vec![0; 5000])];
+        for bad in [frame_with(1, 0, true, 9, vec![]), frame_with(1, 0, true, 1, undecodable)] {
+            let mut s = preferring();
+            let t0 = Instant::ZERO;
+            s.feed(t0, &frame(10, 0, false, vec![]));
+            let ev = s.feed(t0, &bad);
+            assert!(!ev.contains(&SubscriberEvent::SimulationTakeover), "{ev:?}");
+            assert!(!s.simulation_active());
+            assert_eq!(s.next_timeout(), Some(t0.plus_millis(u64::from(TAL_MS))), "the live state keeps its deadline");
+            assert!(matches!(s.feed(t0, &frame(11, 0, false, vec![])).as_slice(), [SubscriberEvent::NewState { st_num: 11, .. }]));
+            s.on_timeout(t0.plus_millis(1000));
+            assert_eq!(s.poll_event(), Some(SubscriberEvent::Expired));
+        }
+    }
+
+    #[test]
+    fn a_conf_rev_is_adopted_only_from_a_frame_that_was_accepted() {
+        let mut s = Subscriber::new(SubscriberConfig::new(key()));
+        s.feed(Instant::ZERO, &frame_with(1, 0, false, 77, vec![Value::OctetString(vec![0; 5000])]));
+        assert_eq!(s.conf_rev(), None);
+        assert!(matches!(s.feed(Instant::ZERO, &frame(1, 0, false, vec![])).as_slice(), [SubscriberEvent::NewState { .. }]));
+        assert_eq!(s.conf_rev(), Some(1));
+    }
+
+    #[test]
+    fn a_forged_time_allowed_to_live_cannot_hold_the_state_for_weeks() {
+        let mut s = sub();
+        let mut forged = pdu_of(4_000_000_000, 0, false, 1, vec![], UtcTime::default());
+        forged.time_allowed_to_live = u32::MAX;
+        s.feed(Instant::ZERO, &wrap(&forged, false));
+        let hour = Instant::ZERO.plus_millis(3_600_000);
+        let ev = s.feed(hour, &frame(2, 0, false, vec![]));
+        assert!(matches!(ev.as_slice(), [SubscriberEvent::Expired, SubscriberEvent::NewState { st_num: 2, .. }]), "{ev:?}");
     }
 }

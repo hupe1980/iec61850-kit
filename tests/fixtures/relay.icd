@@ -27,22 +27,22 @@
     <LNodeType id="MMXU_T" lnClass="MMXU"><DO name="TotW" type="MV_T"/></LNodeType>
     <LNodeType id="CSWI_T" lnClass="CSWI"><DO name="Pos" type="DPC_T"/></LNodeType>
     <DOType id="INC_T" cdc="INC">
-      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="ACT_T" cdc="ACT">
-      <DA name="general" fc="ST" bType="BOOLEAN"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="MV_T" cdc="MV">
-      <DA name="mag" fc="MX" bType="Struct" type="AnalogueValue_T"/>
-      <DA name="q" fc="MX" bType="Quality"/>
+      <DA name="mag" fc="MX" bType="Struct" type="AnalogueValue_T" dchg="true" dupd="true"/>
+      <DA name="q" fc="MX" bType="Quality" qchg="true"/>
     </DOType>
     <DOType id="DPC_T" cdc="DPC">
-      <DA name="stVal" fc="ST" bType="Dbpos"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Dbpos" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
       <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/>
       <DA name="Oper" fc="CO" bType="Struct" type="Oper_T"/>

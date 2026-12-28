@@ -6,7 +6,7 @@
   "@context": "https://schema.org",
   "@graph": [
     {
-      "@type": "SoftwareSourceCode",
+      "@type": ["SoftwareSourceCode", "SoftwareApplication"],
       "@id": "{{ config.base_url | safe }}/#software",
       "name": "iec61850-kit",
       "description": {{ config.description | json_encode | safe }},
@@ -17,7 +17,10 @@
       "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} },
       "keywords": {{ config.extra.keywords | json_encode | safe }},
       "applicationCategory": "DeveloperApplication",
-      "operatingSystem": "Linux, macOS, Windows, no_std targets"
+      "operatingSystem": "Linux, macOS, Windows",
+      "isAccessibleForFree": true,
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" },
+      "sameAs": ["{{ config.extra.crate }}", "{{ config.extra.api_docs }}"]
     },
     {
       "@type": "WebSite",
@@ -56,7 +59,7 @@
 <section class="hero">
   <div class="wrap">
     <div>
-      <span class="eyebrow">GOOSE · Sampled Values · MMS client &amp; server · Edition 2.1</span>
+      <span class="eyebrow">GOOSE · Sampled Values · MMS client &amp; server · SCL · IED simulator</span>
       <h1>IEC 61850, in Rust.</h1>
       <p class="lede">
         Publish and subscribe to <strong>GOOSE</strong> and <strong>Sampled Values</strong> on

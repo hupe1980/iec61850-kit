@@ -12,7 +12,7 @@ use std::time::Duration;
 use iec61850_kit::Fc;
 use iec61850_kit::client::{Client, ControlModel, RcbSettings, TrgOps};
 use iec61850_kit::proto::data::{Dbpos, Typed, Value};
-use iec61850_kit::server::{Ied, Server, Stage};
+use iec61850_kit::server::{Execution, Ied, Server, Stage};
 
 /// One bay: a trip signal, a measurement and a breaker, with a report control block over a
 /// data set of the trip. Everything below is read out of this and nothing else.
@@ -41,10 +41,10 @@ const RELAY: &str = r#"<?xml version="1.0"?>
     <LNodeType id="PTRC_T" lnClass="PTRC"><DO name="Tr" type="ACT_T"/></LNodeType>
     <LNodeType id="MMXU_T" lnClass="MMXU"><DO name="TotW" type="MV_T"/></LNodeType>
     <LNodeType id="CSWI_T" lnClass="CSWI"><DO name="Pos" type="DPC_T"/></LNodeType>
-    <DOType id="ACT_T" cdc="ACT"><DA name="general" fc="ST" bType="BOOLEAN"/><DA name="q" fc="ST" bType="Quality"/></DOType>
-    <DOType id="MV_T" cdc="MV"><DA name="mag" fc="MX" bType="Struct" type="AV_T"/></DOType>
+    <DOType id="ACT_T" cdc="ACT"><DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/><DA name="q" fc="ST" bType="Quality" qchg="true"/></DOType>
+    <DOType id="MV_T" cdc="MV"><DA name="mag" fc="MX" bType="Struct" type="AV_T" dchg="true"/></DOType>
     <DOType id="DPC_T" cdc="DPC">
-      <DA name="stVal" fc="ST" bType="Dbpos"/>
+      <DA name="stVal" fc="ST" bType="Dbpos" dchg="true"/>
       <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/>
       <DA name="Oper" fc="CO" bType="Struct" type="Oper_T"/>
     </DOType>
@@ -67,7 +67,7 @@ fn main() -> iec61850_kit::Result<()> {
         if event.stage == Stage::Operate {
             println!("server: the breaker is asked for {:?}", event.request.ctl_val);
         }
-        Ok(())
+        Ok(Execution::Done)
     }));
     let addr = server.local_addr()?.to_string();
     let updates = server.handle();

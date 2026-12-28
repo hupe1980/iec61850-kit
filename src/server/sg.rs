@@ -24,9 +24,9 @@ use alloc::vec::Vec;
 use core::result::Result;
 
 use super::acsi::AssocId;
-use super::ied::{BlockKind, DATA_ACCESS_DENIED, DATA_ACCESS_VALUE_INVALID, Ied};
+use super::ied::{BlockKind, DATA_ACCESS_DENIED, DATA_ACCESS_NON_EXISTENT, DATA_ACCESS_VALUE_INVALID, Ied, unsigned_of};
 use crate::common::{Fc, Instant, Now};
-use crate::proto::data::Value;
+use crate::proto::data::{Typed, Value};
 
 /// One logical device's setting groups.
 #[derive(Debug)]
@@ -41,15 +41,20 @@ struct Groups {
     /// **`SG`** form, which is the one the model publishes; the `SE` form differs only in its
     /// functional constraint.
     values: BTreeMap<u32, BTreeMap<String, Value>>,
-    /// The association that holds the edit reservation.
-    editor: Option<AssocId>,
-    /// When that reservation lapses, from the `SGCB`'s `ResvTms`.
-    ///
-    /// A client that selects a group for editing and then goes quiet without closing its
-    /// association would otherwise hold the whole logical device's settings for ever;
-    /// `ResvTms` is the attribute that exists to stop it, so the server acts on it rather than
-    /// only publishing it.
-    editor_until: Option<Instant>,
+    /// The client that selected a group for editing. Everything the edit service does hangs off
+    /// this one field: with nobody in it there is no edit copy to read, write or confirm.
+    editor: Option<Editor>,
+}
+
+/// Who is editing which group, and until when.
+#[derive(Clone, Copy, Debug)]
+struct Editor {
+    assoc: AssocId,
+    group: u32,
+    /// From the `SGCB`'s `ResvTms`. A client that selects a group and then goes quiet without
+    /// closing its association would otherwise hold the whole logical device's settings for
+    /// ever.
+    until: Option<Instant>,
 }
 
 /// The setting-group engine over every logical device of an [`Ied`].
@@ -67,7 +72,7 @@ impl SettingGroups {
     pub fn new(ied: &Ied) -> SettingGroups {
         let mut devices = Vec::new();
         for block in ied.blocks().iter().filter(|b| b.kind == BlockKind::SettingGroup) {
-            let count = ied.value(&alloc::format!("{}$NumOfSG", block.reference)).and_then(unsigned_of).unwrap_or(1).max(1);
+            let count = ied.number(&block.reference, "NumOfSG").max(1);
             let mut values: BTreeMap<u32, BTreeMap<String, Value>> = (1..=count).map(|g| (g, BTreeMap::new())).collect();
             for (reference, per_group, fallback) in settings_of(ied, &block.domain) {
                 for group in 1..=count {
@@ -79,135 +84,95 @@ impl SettingGroups {
                     }
                 }
             }
-            devices.push(Groups { block: block.reference.clone(), domain: block.domain.clone(), count, values, editor: None, editor_until: None });
+            devices.push(Groups { block: block.reference.clone(), domain: block.domain.clone(), count, values, editor: None });
         }
         SettingGroups { devices }
     }
 
-    /// The control block of the logical device a reference belongs to.
-    fn device(&self, domain: &str) -> Option<&Groups> {
-        self.devices.iter().find(|g| g.domain == domain)
-    }
-
-    fn device_mut(&mut self, domain: &str) -> Option<&mut Groups> {
-        self.devices.iter_mut().find(|g| g.domain == domain)
-    }
-
-    /// Whether `reference` is a setting group control block attribute.
-    pub fn is_block(&self, reference: &str) -> Option<(String, String)> {
-        let (block, attribute) = reference.rsplit_once('$')?;
-        self.devices.iter().find(|g| g.block == block).map(|_| (String::from(block), String::from(attribute)))
+    /// Whether `block` is a setting group control block this engine serves.
+    pub fn has(&self, block: &str) -> bool {
+        self.devices.iter().any(|g| g.block == block)
     }
 
     /// Put the engineered active group into force at start-up.
     pub fn activate_initial(&mut self, ied: &mut Ied) {
-        let plan: Vec<(String, u32)> =
-            self.devices.iter().map(|g| (g.domain.clone(), ied.value(&alloc::format!("{}$ActSG", g.block)).and_then(unsigned_of).unwrap_or(1))).collect();
-        for (domain, group) in plan {
-            self.apply_group(ied, &domain, group);
+        for g in &self.devices {
+            g.activate(ied, ied.number(&g.block, "ActSG").max(1));
         }
     }
 
-    /// A write to an `SGCB` attribute.
+    /// A client's write of an `SGCB` attribute: checked, stored and acted on.
     pub fn on_block_write(&mut self, assoc: AssocId, ied: &mut Ied, block: &str, attribute: &str, value: &Value, now: Now) -> Result<(), i64> {
-        let Some(domain) = self.devices.iter().find(|g| g.block == block).map(|g| g.domain.clone()) else { return Ok(()) };
         // An expired reservation is released before the write is judged, or a client would be
         // refused by a hold that has already run out.
-        self.expire(now.mono);
-        let wall = now.wall;
+        self.on_timeout(ied, now.mono);
+        let g = self.devices.iter_mut().find(|g| g.block == block).ok_or(DATA_ACCESS_NON_EXISTENT)?;
+        let path = alloc::format!("{block}${attribute}");
+        ied.check(&path, value)?;
+        let held_by_other = g.editor.is_some_and(|e| e.assoc != assoc);
         match attribute {
             "ActSG" => {
-                let Some(group) = unsigned_of(value) else { return Err(DATA_ACCESS_VALUE_INVALID) };
-                if !self.device(&domain).is_some_and(|g| group >= 1 && group <= g.count) {
-                    return Err(DATA_ACCESS_VALUE_INVALID);
-                }
-                self.apply_group(ied, &domain, group);
-                let _ = ied.set_internal(&alloc::format!("{block}$LActTm"), Value::BinaryTime(wall.to_octets().to_vec()));
-                Ok(())
+                let group = unsigned_of(value).filter(|n| (1..=g.count).contains(n)).ok_or(DATA_ACCESS_VALUE_INVALID)?;
+                g.activate(ied, group);
+                ied.put(block, "LActTm", Value::BinaryTime(now.wall.to_octets().to_vec()));
+                return Ok(());
             }
             "EditSG" => {
-                let Some(group) = unsigned_of(value) else { return Err(DATA_ACCESS_VALUE_INVALID) };
-                let Some(g) = self.device_mut(&domain) else { return Ok(()) };
-                if group == 0 {
-                    // Releasing: only the client that holds it may, and doing so abandons
-                    // whatever it had written into the edit copy.
-                    if g.editor.is_some_and(|e| e != assoc) {
-                        return Err(DATA_ACCESS_DENIED);
-                    }
-                    g.editor = None;
-                    g.editor_until = None;
-                    return Ok(());
-                }
-                if group > g.count {
-                    return Err(DATA_ACCESS_VALUE_INVALID);
-                }
-                if g.editor.is_some_and(|e| e != assoc) {
+                let group = unsigned_of(value).filter(|n| *n <= g.count).ok_or(DATA_ACCESS_VALUE_INVALID)?;
+                if held_by_other {
                     return Err(DATA_ACCESS_DENIED);
                 }
-                g.editor = Some(assoc);
-                g.editor_until = reservation_deadline(ied, block, now.mono);
-                let group_values = g.values.get(&group).cloned().unwrap_or_default();
+                if group == 0 {
+                    // Releasing abandons whatever was written into the edit copy.
+                    g.release(ied);
+                    return Ok(());
+                }
+                g.editor = Some(Editor { assoc, group, until: deadline(ied.number(block, "ResvTms"), now.mono) });
                 // Selecting a group for editing fills the edit copy with what that group
                 // currently holds, so a client that changes one setting does not blank the
                 // rest when it confirms. It is the *server* filling in a scratch copy, so it
                 // goes in through `set_internal` and does not make a report claim the
                 // settings changed — nothing in force has moved.
-                for (reference, v) in group_values {
-                    let _ = ied.set_internal(&edit_reference(&reference), v);
+                for (reference, v) in g.values.get(&group).into_iter().flatten() {
+                    let _ = ied.set_internal(&edit_reference(reference), v.clone());
                 }
-                Ok(())
             }
             "CnfEdit" => {
-                if !bool_of(value).unwrap_or(false) {
+                if value.as_bool() != Some(true) {
                     return Ok(());
                 }
-                let Some(g) = self.device_mut(&domain) else { return Ok(()) };
-                if g.editor.is_some_and(|e| e != assoc) {
-                    return Err(DATA_ACCESS_DENIED);
-                }
-                let group = ied.value(&alloc::format!("{block}$EditSG")).and_then(unsigned_of).unwrap_or(0);
-                if group == 0 || group > g.count {
-                    // Confirming with no group selected is the mistake this exists to catch.
-                    return Err(DATA_ACCESS_DENIED);
-                }
-                let references: Vec<String> = g.values.get(&group).map(|m| m.keys().cloned().collect()).unwrap_or_default();
-                let mut edited = BTreeMap::new();
-                for reference in references {
-                    if let Some(v) = ied.value(&edit_reference(&reference)) {
-                        edited.insert(reference, v.clone());
+                // Only the client that selected the group may confirm it: anybody else would be
+                // putting settings into force that somebody was still writing.
+                let editor = g.editor.filter(|e| e.assoc == assoc).ok_or(DATA_ACCESS_DENIED)?;
+                for (reference, held) in g.values.get_mut(&editor.group).into_iter().flatten() {
+                    if let Some(v) = ied.value(&edit_reference(reference)) {
+                        *held = v.clone();
                     }
                 }
-                if let Some(slot) = g.values.get_mut(&group) {
-                    for (reference, v) in edited {
-                        slot.insert(reference, v);
-                    }
-                }
-                let active = ied.value(&alloc::format!("{block}$ActSG")).and_then(unsigned_of).unwrap_or(1);
-                let domain = g.domain.clone();
                 // Confirming the group that is *in force* changes the settings the device is
                 // protecting with, immediately. That is the standard's behaviour and it is
                 // why a half-written group must never get this far.
-                if active == group {
-                    self.apply_group(ied, &domain, group);
+                if ied.number(block, "ActSG") == editor.group {
+                    g.activate(ied, editor.group);
                 }
-                Ok(())
+                // `CnfEdit` is a command, not a state: it reads false before and after.
+                return Ok(());
             }
             // `ResvTms` is how long the *client* wants the edit reservation held for, so it
             // is the client's to write — and writing it re-arms a reservation already held.
             "ResvTms" => {
-                let Some(seconds) = unsigned_of(value) else { return Err(DATA_ACCESS_VALUE_INVALID) };
-                let Some(g) = self.device_mut(&domain) else { return Ok(()) };
-                if g.editor.is_some_and(|e| e != assoc) {
+                let seconds = unsigned_of(value).filter(|n| u16::try_from(*n).is_ok()).ok_or(DATA_ACCESS_VALUE_INVALID)?;
+                if held_by_other {
                     return Err(DATA_ACCESS_DENIED);
                 }
-                if g.editor == Some(assoc) {
-                    g.editor_until = (seconds > 0).then(|| now.mono.plus_millis(u64::from(seconds) * 1000));
+                if let Some(e) = &mut g.editor {
+                    e.until = deadline(seconds, now.mono);
                 }
-                Ok(())
             }
             // `NumOfSG` and `LActTm` are the device's to say, not the client's.
-            _ => Err(DATA_ACCESS_DENIED),
+            _ => return Err(DATA_ACCESS_DENIED),
         }
+        ied.set_internal(&path, value.clone())
     }
 
     /// A **read** of a setting under `SE`.
@@ -216,37 +181,21 @@ impl SettingGroups {
     /// selected there is no edit copy, and answering with the scratch the model was seeded
     /// with would tell a client it is looking at a setting group when it is not.
     ///
-    /// The reservation itself is *not* checked. A second client may look at what the first is
+    /// Who selected it is *not* checked. A second client may look at what the first is
     /// editing — that is an operator watching a change being made, and refusing it would hide
     /// the one thing an operator most wants to see.
-    pub fn on_edit_read(&self, assoc: AssocId, ied: &Ied, reference: &str) -> Result<(), i64> {
-        let _ = assoc;
-        let Some((domain, _)) = reference.split_once('/') else { return Err(DATA_ACCESS_DENIED) };
-        let Some(g) = self.device(domain) else { return Err(DATA_ACCESS_DENIED) };
-        let group = ied.value(&alloc::format!("{}$EditSG", g.block)).and_then(unsigned_of).unwrap_or(0);
-        if group == 0 { Err(DATA_ACCESS_DENIED) } else { Ok(()) }
+    pub fn on_edit_read(&self, reference: &str) -> Result<(), i64> {
+        self.editor_of(reference).map(|_| ())
     }
 
-    /// A write to a setting under `SE`.
-    pub fn on_edit_write(&mut self, assoc: AssocId, ied: &Ied, reference: &str) -> Result<(), i64> {
-        let Some((domain, _)) = reference.split_once('/') else { return Err(DATA_ACCESS_DENIED) };
-        let Some(g) = self.device(domain) else { return Err(DATA_ACCESS_DENIED) };
-        let group = ied.value(&alloc::format!("{}$EditSG", g.block)).and_then(unsigned_of).unwrap_or(0);
-        // With no group selected there is no edit copy, and a server that accepts the write
-        // anyway lets a client believe it has changed a setting it has not.
-        if group == 0 {
-            return Err(DATA_ACCESS_DENIED);
-        }
-        if g.editor.is_some_and(|e| e != assoc) {
-            return Err(DATA_ACCESS_DENIED);
-        }
-        Ok(())
+    /// A write to a setting under `SE`: only by the client that selected a group for editing.
+    pub fn on_edit_write(&self, assoc: AssocId, reference: &str) -> Result<(), i64> {
+        if self.editor_of(reference)?.assoc == assoc { Ok(()) } else { Err(DATA_ACCESS_DENIED) }
     }
 
-    /// A write to a setting under `SG` — always refused: what is in force changes by
-    /// activating a group, never by writing a value into it.
-    pub const fn on_active_write() -> Result<(), i64> {
-        Err(DATA_ACCESS_DENIED)
+    fn editor_of(&self, reference: &str) -> Result<Editor, i64> {
+        let domain = reference.split_once('/').map(|(domain, _)| domain);
+        self.devices.iter().find(|g| Some(g.domain.as_str()) == domain).and_then(|g| g.editor).ok_or(DATA_ACCESS_DENIED)
     }
 
     /// An association ended: release the edit reservation it held.
@@ -255,69 +204,47 @@ impl SettingGroups {
     /// association. A report reservation exists so a client can come back to a subscription;
     /// an edit reservation holds a half-written protection group, and leaving a device's
     /// settings locked by a client that is gone is the opposite of what `CnfEdit` is for.
-    pub fn on_association_closed(&mut self, assoc: AssocId) {
-        for g in &mut self.devices {
-            if g.editor == Some(assoc) {
-                g.editor = None;
-                g.editor_until = None;
-            }
+    pub fn on_association_closed(&mut self, ied: &mut Ied, assoc: AssocId) {
+        for g in self.devices.iter_mut().filter(|g| g.editor.is_some_and(|e| e.assoc == assoc)) {
+            g.release(ied);
         }
     }
 
     /// Release edit reservations whose `ResvTms` has run out.
     pub fn on_timeout(&mut self, ied: &mut Ied, now: Instant) {
-        let lapsed: Vec<String> =
-            self.devices.iter().filter(|g| g.editor.is_some() && g.editor_until.is_some_and(|u| now >= u)).map(|g| g.block.clone()).collect();
-        self.expire(now);
-        // `EditSG` back to zero, because "no group is selected" is what the release means and
-        // a client reading the block has to see it.
-        for block in lapsed {
-            let _ = ied.set_internal(&alloc::format!("{block}$EditSG"), Value::Unsigned(0));
+        for g in self.devices.iter_mut().filter(|g| g.editor.and_then(|e| e.until).is_some_and(|until| now >= until)) {
+            g.release(ied);
         }
     }
 
     /// When this layer next needs [`SettingGroups::on_timeout`].
     pub fn next_timeout(&self) -> Option<Instant> {
-        self.devices.iter().filter(|g| g.editor.is_some()).filter_map(|g| g.editor_until).min()
-    }
-
-    fn expire(&mut self, now: Instant) {
-        for g in &mut self.devices {
-            if g.editor_until.is_some_and(|u| now >= u) {
-                g.editor = None;
-                g.editor_until = None;
-            }
-        }
-    }
-
-    /// `CnfEdit` is a **command**, not a state: it is written true to apply the edit and the
-    /// server puts it back, exactly as `GI` and `PurgeBuf` work on a report control block. A
-    /// server that leaves it true answers "is an edit being confirmed?" with yes for ever.
-    pub fn after_block_write(&mut self, ied: &mut Ied, block: &str, attribute: &str) {
-        if attribute == "CnfEdit" && self.devices.iter().any(|g| g.block == block) {
-            let _ = ied.set_internal(&alloc::format!("{block}$CnfEdit"), Value::Boolean(false));
-        }
-    }
-
-    /// Copy a group's values into the active (`SG`) settings.
-    fn apply_group(&mut self, ied: &mut Ied, domain: &str, group: u32) {
-        let Some(g) = self.devices.iter().find(|g| g.domain == domain) else { return };
-        let block = g.block.clone();
-        let Some(values) = g.values.get(&group).cloned() else { return };
-        for (reference, v) in values {
-            let _ = ied.write_leaf(&reference, v);
-        }
-        let _ = ied.write_leaf(&alloc::format!("{block}$ActSG"), Value::Unsigned(u64::from(group)));
+        self.devices.iter().filter_map(|g| g.editor?.until).min()
     }
 }
 
-/// When an edit reservation taken now lapses, from the block's `ResvTms`.
-///
-/// Zero — the usual engineered value — means no deadline: the reservation then lives exactly
-/// as long as the association does.
-fn reservation_deadline(ied: &Ied, block: &str, now: Instant) -> Option<Instant> {
-    let seconds = ied.value(&alloc::format!("{block}$ResvTms")).and_then(unsigned_of).unwrap_or(0);
-    (seconds > 0).then(|| now.plus_millis(u64::from(seconds) * 1000))
+impl Groups {
+    /// Nobody is editing any more, and `EditSG` says so: a client reading the block has to see
+    /// that no group is selected.
+    fn release(&mut self, ied: &mut Ied) {
+        self.editor = None;
+        ied.put(&self.block, "EditSG", Value::Unsigned(0));
+    }
+
+    /// Put a group's values into force.
+    fn activate(&self, ied: &mut Ied, group: u32) {
+        let Some(values) = self.values.get(&group) else { return };
+        for (reference, v) in values {
+            let _ = ied.write_leaf(reference, v.clone());
+        }
+        let _ = ied.write_leaf(&alloc::format!("{}$ActSG", self.block), Value::Unsigned(u64::from(group)));
+    }
+}
+
+/// When an edit reservation taken now lapses. Zero — the usual engineered value — means no
+/// deadline: the reservation then lives exactly as long as the association does.
+fn deadline(resv_tms: u32, now: Instant) -> Option<Instant> {
+    (resv_tms > 0).then(|| now.plus_millis(u64::from(resv_tms) * 1000))
 }
 
 /// The `SE` form of a setting whose `SG` reference is given.
@@ -361,21 +288,6 @@ fn walk(ied: &Ied, domain: &str, ln: &str, do_path: &str, object: &crate::model:
     }
     for s in &object.sub_objects {
         walk(ied, domain, ln, &alloc::format!("{do_path}${}", s.name), s, out);
-    }
-}
-
-fn unsigned_of(v: &Value) -> Option<u32> {
-    match v {
-        Value::Unsigned(n) => u32::try_from(*n).ok(),
-        Value::Integer(n) => u32::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
-fn bool_of(v: &Value) -> Option<bool> {
-    match v {
-        Value::Boolean(b) => Some(*b),
-        _ => None,
     }
 }
 

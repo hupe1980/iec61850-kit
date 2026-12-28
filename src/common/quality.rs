@@ -82,8 +82,9 @@ impl Quality {
     /// Number of significant bits with `derived` (9-2LE sampled values).
     pub const BITS_SV: u8 = 14;
 
-    /// Pack into an integer whose bit 31 is quality bit 0 (the layout of the first octets
-    /// of the BER bit string and of the 32-bit quality word in 9-2LE sample data).
+    /// Pack into an integer whose bit 31 is quality bit 0: the layout of the first octets of
+    /// the BER bit string MMS and GOOSE carry. A sampled value's quality word numbers its bits
+    /// from the other end — see [`Quality::to_sv_word`].
     pub const fn to_bits_msb(self) -> u32 {
         let validity = match self.validity {
             Validity::Good => 0,
@@ -141,6 +142,26 @@ impl Quality {
         }
     }
 
+    /// The 32-bit quality word of a sampled value, where quality bit *n* is `1 << n` — the
+    /// mirror image of the bit string MMS and GOOSE carry. The word travels big-endian, so an
+    /// invalid sample is `00 00 00 02`.
+    pub const fn to_sv_word(self) -> u32 {
+        self.to_bits_msb().reverse_bits()
+    }
+
+    /// Read the 32-bit quality word of a sampled value.
+    ///
+    /// The reserved validity decodes as [`Validity::Invalid`]: it is what an implementation
+    /// that swaps the two validity bits sends for "invalid", and a protection function must not
+    /// act on such a sample.
+    pub const fn from_sv_word(word: u32) -> Quality {
+        let mut q = Quality::from_bits_msb(word.reverse_bits());
+        if matches!(q.validity, Validity::Reserved) {
+            q.validity = Validity::Invalid;
+        }
+        q
+    }
+
     /// The two octets of the BER bit-string contents (without the unused-bits octet), for
     /// the 13-bit MMS encoding.
     pub const fn to_octets(self) -> [u8; 2] {
@@ -177,5 +198,34 @@ mod tests {
         assert!(Quality::GOOD.is_good());
         assert!(!q.is_good());
         assert!(Quality { derived: true, ..Quality::GOOD }.is_good());
+    }
+
+    #[test]
+    fn the_sampled_value_word_numbers_its_bits_from_the_least_significant() {
+        let q = Quality { validity: Validity::Invalid, test: true, derived: true, ..Quality::GOOD };
+        assert_eq!(q.to_sv_word(), 0x2802);
+        assert_eq!(Quality::from_sv_word(0x2802), q);
+        assert_eq!(Quality::from_sv_word(1).validity, Validity::Invalid, "the swapped spelling of invalid");
+        for n in 0..14 {
+            let word = 1u32 << n;
+            assert_eq!(Quality::from_sv_word(word).is_good(), n == 13, "bit {n}: only `derived` leaves a value good");
+            if n != 0 {
+                assert_eq!(Quality::from_sv_word(word).to_sv_word(), word);
+            }
+        }
+    }
+
+    /// The values libiec61850, dscsystems, iec61850-rust and Wireshark all put on the wire.
+    #[test]
+    fn sampled_value_words_agree_with_other_implementations() {
+        for (word, q) in [
+            (0x0000_0000, Quality::GOOD),
+            (0x0000_0002, Quality { validity: Validity::Invalid, ..Quality::GOOD }),
+            (0x0000_0003, Quality { validity: Validity::Questionable, ..Quality::GOOD }),
+            (0x0000_0800, Quality { test: true, ..Quality::GOOD }),
+        ] {
+            assert_eq!(q.to_sv_word(), word, "{q:?}");
+            assert_eq!(Quality::from_sv_word(q.to_sv_word()), q);
+        }
     }
 }

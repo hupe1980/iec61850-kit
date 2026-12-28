@@ -1,6 +1,6 @@
 +++
-title = "SCL and the IED model"
-description = "Load an IEC 61850-6 SCL file — ICD, CID or SCD — into an IED model in Rust, resolve what an IED subscribes to, catch errors the XML schema permits, and edit the file without reformatting it."
+title = "Read, validate and edit SCL files in Rust"
+description = "Load ICD, CID and SCD files (IEC 61850-6) in Rust, resolve subscriptions, find errors the XML schema permits, and edit without reformatting."
 weight = 50
 
 [extra]
@@ -57,7 +57,8 @@ Every diagnostic carries a **stable code** you can match on, and an SCL path say
 | `MissingDOType` / `MissingDAType` | A DO or a `Struct` attribute references a missing type |
 | `MissingFc` / `UnknownFc` | A data attribute has no functional constraint, or an unknown one |
 | `BadFcda` | A data-set member has no usable `fc` |
-| `BadAddress` | A `GSE` or `SMV` address is incomplete or unparsable |
+| `BadAddress` | A `GSE` or `SMV` address is incomplete or unparsable, or its VLAN ID or priority is out of range (loaded with the default) |
+| `BadValue` | A boolean that is not `true`, `false`, `1` or `0`, or a number that is not one; loaded with the schema's default |
 | `MissingAttribute` | A required `name`, `type`, `inst` or `lnType` is absent |
 | `NestingTooDeep` | Type nesting deeper than the loader follows |
 | `UnresolvedArrayCount` | A `count` naming an attribute that does not resolve; loaded as a scalar |
@@ -71,6 +72,13 @@ use iec61850_kit::scl::LoadOptions;
 let model = IedModel::from_scl_with(&xml, Some("IED1"), LoadOptions { strict: true })?;
 // The first thing that would have been a diagnostic is an error instead.
 ```
+
+### Files that are larger than they look
+
+A type is written once and used by name, so two kilobytes of `DataTypeTemplates` can describe
+millions of attributes. An IED that expands to more than `scl::MAX_NODES` (one million) data
+objects and attributes is an error, strict or not. Loading every IED of a document
+(`Scl::models`, `validate`, `subscriptions`) shares one such limit plus a node per byte of file.
 
 ## Building publishers from it
 
@@ -142,7 +150,8 @@ the same signal, the binding is reported as ambiguous.
 
 `ExtRef`s that resolve to nothing — an unknown publisher, a control block with no
 `Communication` address — come back in `subs.unresolved`. An `ExtRef` with no `iedName` is an
-unbound input and is not reported.
+unbound input and is not reported. `iedName="@"` is the schema's "this IED" and resolves to the
+subscriber itself.
 
 Control blocks resolve by either reference form:
 
@@ -320,7 +329,9 @@ std::fs::write("bay.scd", doc.as_str())?;
 
 Each operation is one transaction: if its result would not be well-formed XML it is refused and
 the document is unchanged, and `undo`/`redo` restore exact bytes. New elements go where the
-schema requires them, indented like their siblings, with the file's own line ending.
+schema requires them, indented like their siblings, with the file's own line ending. A VLAN ID
+above 12 bits or a priority above 7 is refused, and `MinTime`/`MaxTime` are always written in
+milliseconds, whatever unit the file had there.
 
 | Operation | References kept consistent |
 |---|---|

@@ -41,7 +41,8 @@ pub enum ChannelType {
     Float32,
     /// IEEE 754 double precision, eight octets.
     Float64,
-    /// The four-octet quality word (IEC 61850-7-3 bits from the most significant end).
+    /// The four-octet quality word, IEC 61850-7-3 bit *n* at `1 << n`
+    /// ([`Quality::to_sv_word`](crate::common::Quality::to_sv_word)).
     Quality,
     /// The eight-octet `Timestamp`.
     Timestamp,
@@ -213,7 +214,7 @@ impl SampleLayout {
                 slot.copy_from_slice(&v.to_be_bytes());
                 return Ok(());
             }
-            (ChannelType::Quality, ChannelValue::Quality(q)) => u64::from(q.to_bits_msb()).to_be_bytes(),
+            (ChannelType::Quality, ChannelValue::Quality(q)) => u64::from(q.to_sv_word()).to_be_bytes(),
             (ChannelType::Timestamp, ChannelValue::Timestamp(t)) => {
                 slot.copy_from_slice(&t.to_octets());
                 return Ok(());
@@ -259,7 +260,7 @@ fn read(kind: ChannelType, bytes: &[u8]) -> ChannelValue {
         ChannelType::Unsigned(_) => ChannelValue::Unsigned(unsigned),
         ChannelType::Float32 => ChannelValue::Float(f64::from(f32::from_bits(unsigned as u32))),
         ChannelType::Float64 => ChannelValue::Float(f64::from_bits(unsigned)),
-        ChannelType::Quality => ChannelValue::Quality(Quality::from_bits_msb(unsigned as u32)),
+        ChannelType::Quality => ChannelValue::Quality(Quality::from_sv_word(unsigned as u32)),
         ChannelType::Timestamp => {
             let mut o = [0u8; 8];
             o.copy_from_slice(&unsigned.to_be_bytes());

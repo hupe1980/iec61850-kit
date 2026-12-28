@@ -1,7 +1,10 @@
 +++
-title = "GOOSE"
-description = "Publish and subscribe to IEC 61850 GOOSE in Rust: the retransmission curve, the IEC 62351-6 replay rule, Edition 2 simulation, and the counters an IDS wants."
+title = "IEC 61850 GOOSE in Rust"
+description = "Publish and subscribe to IEC 61850 GOOSE and routable GOOSE in Rust: retransmission, replay protection, simulation and supervision counters."
 weight = 30
+
+[extra]
+nav_title = "GOOSE"
 +++
 
 GOOSE carries protection signals between IEDs — a trip, an interlock, a block — as multicast
@@ -73,7 +76,10 @@ one frame and still hear the following one in time.
 `poll_transmit` returns a slice of a buffer the publisher owns and rewrites. Nothing is
 allocated in the steady state or on a state change: both rewrite buffers the publisher already
 holds. A frame not collected before the next is built is dropped and counted by
-`pubr.dropped()`.
+`pubr.dropped()`. `st_num()` and `sq_num()` are those of the last frame built.
+
+A data set too large for one frame is an error from `new` and from `publish`, and leaves the
+state on the wire as it was: the old values keep being repeated, not half of the new ones.
 
 ## Subscribing
 
@@ -187,15 +193,28 @@ let cfg = SubscriberConfig::new(key).with_simulation(SimulationMode::Preferred);
 once. `Preferred` implements the Edition 2 rule for a device under test: follow the real
 stream until the first simulated frame, emit `SimulationTakeover`, and ignore the real
 publisher from then on. `sub.reset_simulation()` ends the test and forgets the test set's
-counters with it.
+counters with it. A simulated frame takes over only after it has passed every other check — the
+configuration revision, the member count, the encoding — so a broken test set does not silence
+the real publisher.
+
+### How long a publisher may be quiet
+
+`timeAllowedtoLive` is the publisher's own number, 32 bits wide, and a frame claiming 49 days
+would keep a dead publisher's values valid for as long. A subscriber waits at most
+`max_time_allowed_to_live_ms`, 120 000 by default, and counts each frame that asked for more in
+`time_allowed_to_live_capped`:
+
+```rust
+let cfg = SubscriberConfig::new(key).with_max_time_allowed_to_live_ms(10_000);
+```
 
 ## Counters, and the numbers an IDS wants
 
 `sub.stats()` returns every count the subscriber keeps: accepted frames, state changes,
 retransmissions, replays, malformed frames, simulation mismatches, member-count mismatches,
-`confRev` drops, expiries, commissioning transitions, frames for other streams, and events
-dropped because the application stopped draining. Counters survive even when the bounded event
-queue drops events.
+`confRev` drops, expiries, capped `timeAllowedtoLive`, commissioning transitions, frames for
+other streams, and events dropped because the application stopped draining. The counters stay
+correct even when the bounded event queue drops events.
 
 Two of them are worth calling out:
 
@@ -298,8 +317,44 @@ overwritten before it is sent, and `Server::frames_dropped()` counts any the out
 take. Writing `true` again restarts nothing; a block the file gives no address is refused with
 `object-value-invalid`.
 
+## Routable GOOSE (R-GOOSE)
+
+With the `routable` feature, the same publisher and subscriber work across a router. The
+session layer of IEC TR 61850-90-5 wraps the APDU into a UDP datagram and authenticates it with
+an HMAC under a key both ends hold. Sampled Values travel the same way.
+
+```rust
+use iec61850_kit::proto::rsession::{Key, Mac, Payload, Receiver, Sender, Version};
+
+// Publishing: wrap each frame the publisher emits.
+let mut sender = Sender::new(Version::V2, Some(Key::new(1, Mac::HmacSha256_128, secret)?), first_number);
+while let Some(frame) = publisher.poll_transmit() {
+    socket.send_to(&sender.wrap(&[Payload::from_frame(frame)?])?, "239.192.0.1:102")?;
+}
+
+// Subscribing: what the receiver admits goes to the subscriber.
+let mut receiver = Receiver::new().with_key(Key::new(1, Mac::HmacSha256_128, secret)?);
+match receiver.admit(now, datagram) {
+    Ok(spdu) => for payload in spdu.payloads() {
+        subscriber.on_frame(now, &payload.to_frame(&header)?);
+    },
+    Err(refusal) => eprintln!("{refusal}"),
+}
+```
+
+- **Take `first_number` from a clock**, for example the seconds since the epoch. A receiver
+  refuses numbers it has seen, so a publisher that restarts at zero looks like a replay. For
+  publishers that do restart at zero, `Receiver::with_restart_after(ms)` admits them again after
+  that much silence; `Receiver::forget` does so once.
+- **Session version 1 or 2.** The receiver reads both. libiec61850 sends version 2.
+- **The key authenticates a group**: every subscriber that can check a message could also have
+  sent it.
+- Encryption and automatic key distribution (GDOI) are not included.
+
+A complete program: `cargo run --features routable --example routable_goose`.
+
 ## Not included
 
 *Emitting* fixed-length encoded GOOSE (`GSEControl.fixedOffs`, Edition 2.1 — decoding it
-works), the IEC 62351-6 layer-2 authentication extension, routable GOOSE over UDP
-(IEC TR 61850-90-5), and Edition 1 GSSE.
+works, and `scl::validate` warns about a control block that asks for it), the IEC 62351-6
+layer-2 authentication extension, and Edition 1 GSSE.

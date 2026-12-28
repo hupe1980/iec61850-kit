@@ -134,6 +134,12 @@ impl<'a> Associate<'a> {
         self.result == Some(RESULT_ACCEPTED)
     }
 
+    /// The number inside `result-source-diagnostic`, e.g. 13 for `authentication-failure`.
+    pub fn diagnostic_code(&self) -> Option<i64> {
+        let source = Cursor::new(self.result_diagnostic?).next()?.ok()?;
+        source.children().next()?.ok()?.integer_i64().ok()
+    }
+
     /// The encoded MMS PDU the association information carries.
     pub fn mms_pdu(&self) -> Option<&'a [u8]> {
         self.user_information.map(|u| u.value)

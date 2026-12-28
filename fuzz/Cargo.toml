@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-iec61850-kit = { path = "..", default-features = false, features = ["std", "goose", "sv", "mms", "scl", "pcap", "client", "server", "log-redb"] }
+iec61850-kit = { path = "..", default-features = false, features = ["std", "goose", "sv", "routable", "mms", "scl", "pcap", "client", "server", "log-redb"] }
 
 [[bin]]
 name = "goose_frame"
@@ -20,6 +20,12 @@ doc = false
 [[bin]]
 name = "sv_frame"
 path = "fuzz_targets/sv_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rsession"
+path = "fuzz_targets/rsession.rs"
 test = false
 doc = false
 

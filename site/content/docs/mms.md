@@ -1,10 +1,10 @@
 +++
-title = "MMS"
-description = "The IEC 61850 station bus in Rust: the six OSI layers under MMS, the association state machine over them in both roles, and a blocking client that browses, reads, writes, receives decoded reports, operates controllable objects, pulls files, reads logs, edits setting groups and reconnects on a backoff you state."
+title = "IEC 61850 MMS client in Rust"
+description = "Connect to an IED over MMS in Rust: browse, read, write, receive reports, operate controls, transfer files, query logs and edit setting groups."
 weight = 45
 
 [extra]
-nav_title = "MMS"
+nav_title = "MMS client"
 +++
 
 Everything an IEC 61850 client does over TCP is an MMS service. Reading a data attribute is
@@ -154,7 +154,7 @@ What it handles:
 | Negotiation | TPDU size, the peer's `localDetailCalled` as the ceiling on what may be sent, and requests in flight (`negotiatedMaxServOutstandingCalling` at the calling end, `…Called` at the called end) — enforced before sending |
 | Invoke identifiers | allocated, tracked with a deadline each, released on the answer, wrapped below the 32-bit ceiling, and skipped while still outstanding |
 | Segmentation | a TSDU longer than one DT TPDU is split and reassembled, with a limit |
-| Release | an ACSE RLRQ inside a session FINISH, answered with RLRE inside a DISCONNECT; MMS `Conclude` is answered too; `abort` is a COTP DR and is always terminal |
+| Release | MMS `Conclude`, then an ACSE RLRQ inside a session FINISH, answered with RLRE inside a DISCONNECT; `abort` is a COTP DR and is always terminal |
 
 ## The client
 
@@ -172,7 +172,7 @@ for ld in c.server_directory()? {                   // GetServerDirectory
         println!("{ld}/{name}");
     }
     for set in c.data_set_directory(&ld)? {
-        println!("  {set}: {:?}", c.data_set_members(&ld, &set)?);
+        println!("  {set}: {:?}", c.data_set_members(&format!("{ld}/{set}"))?);
     }
 }
 
@@ -210,8 +210,10 @@ See [serving a TLS stream](@/docs/server.md#serve-an-established-tls-connection)
 ### Client services
 
 - **`GetNameList` is paged**: `moreFollows` is followed with `continueAfter`.
-- **Nothing unsolicited is dropped**: reports and command terminations share one queue, which
-  is scanned rather than popped.
+- **Reports and command terminations are queued** while a request is outstanding, up to
+  `ClientConfig::unsolicited_capacity` (4096). Beyond that the oldest is dropped and counted in
+  `Client::unsolicited_dropped`.
+- **`write_many`** writes several attributes in one request, with a result for each.
 - **`ObjectReference::to_mms`** turns `IED1LD0/MMXU1.TotW.mag.f` plus `Fc::MX` into domain
   `IED1LD0`, item `MMXU1$MX$TotW$mag$f`.
 - **`Client::connect_scl`** takes the address, selectors, AP-title and AE-qualifier from

@@ -69,8 +69,12 @@ impl Now {
     }
 
     /// The wall reading as the six-octet `EntryTime` the report and log services publish.
+    ///
+    /// A [`UtcTime`] holds its fraction in units of 2⁻²⁴ s, rounded down, so a clock that read
+    /// exactly 123 ms arrives here up to 60 ns short of it; the division allows for that.
     pub const fn entry(self) -> super::EntryTime {
-        super::EntryTime::from_unix_millis(self.wall.to_unix_nanos() / 1_000_000)
+        const RESOLUTION_NS: u64 = 60;
+        super::EntryTime::from_unix_millis((self.wall.to_unix_nanos() + RESOLUTION_NS) / 1_000_000)
     }
 }
 
@@ -89,10 +93,10 @@ pub trait Clock: core::fmt::Debug {
 /// The system's own wall clock, as [`std::time::SystemTime`] reports it.
 ///
 /// This is the default clock of a server built on `std`. It reports
-/// [`TimeQuality::SYNCHRONIZED`](super::TimeQuality::SYNCHRONIZED) with no leap-second or
-/// accuracy claim, because a plain
-/// system clock knows nothing about how it is disciplined; a deployment that runs
-/// `ptp4l`/`phc2sys` replaces it with a clock that does.
+/// [`TimeQuality::SYNCHRONIZED`](super::TimeQuality::SYNCHRONIZED) always, without an accuracy:
+/// it trusts the host to be disciplined and cannot tell when it is not. A deployment where that
+/// matters — timestamps used as evidence, or a server that refuses old commands by them —
+/// implements [`Clock`] over what `chrony` or `ptp4l` reports.
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
@@ -206,5 +210,15 @@ mod tests {
         assert_eq!(Instant(u64::MAX).plus_millis(1), Instant(u64::MAX));
         assert_eq!(Instant(5).nanos_since(Instant(9)), 0);
         assert_eq!(Instant(9).nanos_since(Instant(5)), 4);
+    }
+
+    #[test]
+    fn an_entry_time_is_the_millisecond_the_clock_read() {
+        for ms in 0..1000u32 {
+            let t = UtcTime::from_unix(1_700_000_000, ms * 1_000_000, crate::common::TimeQuality::SYNCHRONIZED);
+            assert_eq!(Now::new(Instant::ZERO, t).entry().to_unix_millis(), 1_700_000_000_000 + u64::from(ms));
+        }
+        let late = UtcTime::from_unix(1_700_000_000, 123_999_000, crate::common::TimeQuality::SYNCHRONIZED);
+        assert_eq!(Now::new(Instant::ZERO, late).entry().to_unix_millis(), 1_700_000_000_123, "never the next millisecond");
     }
 }

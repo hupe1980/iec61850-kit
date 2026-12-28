@@ -80,6 +80,13 @@ pub enum FindingCode {
     /// separate clients can each enable one. Without `indexed` there is one block whatever
     /// `max` says, so the file promises a number of clients the device cannot serve.
     IndexedReportControl,
+    /// Two `IED` elements have one name, so every reference to it is ambiguous and a loader asked
+    /// for it by name only ever finds the first. The schema forbids it ✅ (`IEDKey`).
+    DuplicateIed,
+    /// A control block asks for something this crate's publisher does not send: `fixedOffs`,
+    /// or an `SmvOpts` field the application has to supply. The stream is conformant without it;
+    /// a device that relies on it needs to know.
+    UnsupportedOption,
 }
 
 /// One thing wrong with the file.
@@ -159,7 +166,10 @@ impl super::Scl<'_> {
         let mut streams: HashMap<(crate::common::MacAddr, u16), String> = HashMap::new();
         let mut appids: HashMap<u16, String> = HashMap::new();
 
-        for model in &models {
+        for (i, model) in models.iter().enumerate() {
+            if models.iter().take(i).any(|m| m.name == model.name) {
+                error(&mut report, FindingCode::DuplicateIed, &model.name, String::from("another IED has this name; references to it are ambiguous"));
+            }
             for d in &model.diagnostics {
                 report.findings.push(Finding { severity: Severity::Error, code: FindingCode::Loader(d.code), at: d.at.clone(), message: d.message.clone() });
             }
@@ -243,6 +253,14 @@ fn check_ied(
                 let at = alloc::format!("{}/{}.{}", ld.name, ln.name, gcb.name);
                 check_reference_length(&at, edition, report);
                 check_data_set(model, ld, ln, gcb.dat_set.as_deref(), &at, report);
+                if gcb.fixed_offs {
+                    warn(
+                        report,
+                        FindingCode::UnsupportedOption,
+                        &at,
+                        String::from("fixedOffs: this crate's publisher sends the variable-length encoding, which every subscriber must accept"),
+                    );
+                }
                 let Some(addr) = &gcb.address else { continue };
                 claim(streams, appids, addr.mac, addr.appid, &at, report);
                 if !GOOSE_APPID.contains(&addr.appid) {
@@ -291,6 +309,7 @@ fn check_ied(
                 check_reference_length(&at, edition, report);
                 check_data_set(model, ld, ln, cb.dat_set.as_deref(), &at, report);
                 check_sample_rate(model, ld, ln, cb, nominal_hz, &at, report);
+                check_smv_opts(cb.opts, &at, report);
                 let Some(addr) = &cb.address else { continue };
                 claim(streams, appids, addr.mac, addr.appid, &at, report);
                 if !SV_APPID.contains(&addr.appid) {
@@ -400,6 +419,22 @@ fn claim(
     // almost always a control block that was copied and not finished.
     if let Some(other) = appids.insert(appid, String::from(at)) {
         warn(report, FindingCode::DuplicateAppid, at, alloc::format!("APPID {appid:#06x} is also used by {other}, on a different address"));
+    }
+}
+
+fn check_smv_opts(opts: crate::model::SmvOpts, at: &str, report: &mut Report) {
+    let asked: Vec<&str> =
+        [(opts.refresh_time, "refreshTime"), (opts.synch_source_id, "synchSourceId"), (opts.security, "security"), (opts.timestamp, "timestamp")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+    if !asked.is_empty() {
+        warn(
+            report,
+            FindingCode::UnsupportedOption,
+            at,
+            alloc::format!("SmvOpts {}: not sent by this crate's publisher unless the application supplies the field", asked.join(", ")),
+        );
     }
 }
 
@@ -739,5 +774,27 @@ mod tests {
         );
         let r = validate(&scl(GOOD_GSE, &cb), 50, Edition::Ed2_1).unwrap();
         assert!(codes(&r, Severity::Error).contains(&FindingCode::UnresolvedSubscription), "{r:#?}");
+    }
+
+    #[test]
+    fn two_ieds_of_one_name_are_an_error_and_both_are_checked() {
+        let one = scl(GOOD_GSE, GOOD_CB);
+        let (start, end) = (one.find("<IED").unwrap(), one.find("</IED>").unwrap() + 6);
+        let second = one[start..end].replace("lnType=\"PTRC_T\"", "lnType=\"Gone_T\"");
+        let two = alloc::format!("{}{second}{}", &one[..end], &one[end..]);
+        let report = validate(&two, 50, Edition::Ed2_1).unwrap();
+        let errors = codes(&report, Severity::Error);
+        assert!(errors.iter().any(|c| alloc::format!("{c:?}") == "DuplicateIed"), "{:#?}", report.findings);
+        assert!(errors.contains(&FindingCode::Loader(DiagnosticCode::MissingLNodeType)), "the second one is loaded too: {:#?}", report.findings);
+    }
+
+    #[test]
+    fn an_option_the_publisher_does_not_honour_is_a_warning() {
+        let cb = GOOD_CB
+            .replace("name=\"gcbTrip\" datSet=\"dsTrip\" confRev=\"1\"", "name=\"gcbTrip\" datSet=\"dsTrip\" confRev=\"1\" fixedOffs=\"true\"")
+            .replace("nofASDU=\"1\"/>", "nofASDU=\"1\"><SmvOpts security=\"true\"/></SampledValueControl>");
+        let report = validate(&scl(GOOD_GSE, &cb), 50, Edition::Ed2_1).unwrap();
+        assert!(report.is_ok(), "{:#?}", report.findings);
+        assert_eq!(report.warnings().filter(|f| alloc::format!("{:?}", f.code) == "UnsupportedOption").count(), 2, "{:#?}", report.findings);
     }
 }

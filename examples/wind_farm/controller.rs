@@ -6,9 +6,10 @@
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
+use iec61850_kit::common::{Clock, SystemClock};
 use iec61850_kit::proto::data::{Typed, Value};
 use iec61850_kit::proto::mms::control::AddCause;
-use iec61850_kit::server::{Server, ServerHandle, Stage};
+use iec61850_kit::server::{CommandId, Execution, Server, ServerHandle, Stage};
 
 /// The plant's active-power setpoint, in watts.
 pub const SETPOINT: &str = "WPPPLANT/WAPC1$CO$WSpt";
@@ -39,27 +40,29 @@ pub fn share(setpoint: f32, available: &[bool]) -> Vec<f32> {
 ///
 /// The hook runs while the server holds its model, so it only checks and hands over. The
 /// worker reads which turbines are available (`Beh` on or test) and commits every turbine's
-/// new output in one transaction, so no client sees half a curtailment.
+/// new output and the plant's setpoint in one transaction, so no client sees half a curtailment.
 pub fn install(server: &mut Server) -> JoinHandle<()> {
-    let (tx, rx) = mpsc::channel::<f32>();
+    let (tx, rx) = mpsc::channel::<(CommandId, f32)>();
     server.on_control(Box::new(move |event| {
         if event.object != SETPOINT || event.stage != Stage::Operate {
-            return Ok(());
+            return Ok(Execution::Done);
         }
         let watts = validate(&event.request.ctl_val)?;
         // The worker only stops when the server is gone, and then nobody is listening.
-        let _ = tx.send(watts);
-        Ok(())
+        let _ = tx.send((event.id, watts));
+        Ok(Execution::Pending)
     }));
     let handle = server.handle();
     std::thread::spawn(move || {
-        for watts in rx {
+        for (command, watts) in rx {
             apply(&handle, watts);
+            // Only now is the command carried out, and the client told so.
+            handle.complete_control(command, Ok(()));
         }
     })
 }
 
-/// Write each turbine's share into its `WTUR` and `WGEN`.
+/// Write each turbine's share into its `WTUR` and `WGEN`, and the setpoint now in force.
 fn apply(handle: &ServerHandle, setpoint: f32) {
     let available: Vec<bool> =
         TURBINES.iter().map(|ld| matches!(handle.read(&format!("{ld}/WTUR1$ST$Beh$stVal")).and_then(|v| v.as_i64()), Some(1 | 3))).collect();
@@ -68,5 +71,7 @@ fn apply(handle: &ServerHandle, setpoint: f32) {
         txn.set(&format!("{ld}/WTUR1$MX$W$mag"), Value::analogue(watts));
         txn.set(&format!("{ld}/WGEN1$MX$W$mag"), Value::analogue(watts));
     }
+    txn.set("WPPPLANT/WAPC1$MX$WSpt$mxVal", Value::analogue(setpoint));
+    txn.set("WPPPLANT/WAPC1$MX$WSpt$t", Value::UtcTime(SystemClock.now()));
     txn.commit();
 }

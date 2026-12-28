@@ -1,14 +1,15 @@
 [package]
 name = "iec61850-kit"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
-description = "IEC 61850 in Rust: GOOSE and Sampled Values, an MMS client and server (also for IEC 61400-25 wind farms), and SCL loading and editing. Panic-free, sans-IO, no_std-capable."
+description = "IEC 61850 in Rust: GOOSE and Sampled Values (also routable), an MMS client and server, SCL loading and editing, and an IED simulator. Sans-IO, no_std-capable."
+homepage = "https://hupe1980.github.io/iec61850-kit/"
 repository = "https://github.com/hupe1980/iec61850-kit"
 keywords = ["iec61850", "goose", "sampled-values", "mms", "substation"]
-categories = ["network-programming", "embedded", "no-std"]
+categories = ["network-programming", "embedded", "no-std", "command-line-utilities"]
 readme = "README.md"
 exclude = ["fuzz/", "site/", ".github/", "scripts/"]
 
@@ -27,6 +28,9 @@ std = []
 # Process-bus codecs, publisher scheduler and subscriber state machines (no_std + alloc).
 goose = []
 sv = []
+# GOOSE and SV over UDP (R-GOOSE, R-SV): the authenticated session layer of IEC TR 61850-90-5
+# (no_std + alloc).
+routable = ["dep:hmac", "dep:sha2"]
 # The OSI stack of IEC 61850-8-1 (TPKT, COTP, session, presentation, ACSE), the MMS PDUs and
 # the sans-IO association state machine in both roles (no_std + alloc).
 mms = []
@@ -37,7 +41,7 @@ pcap = ["std"]
 # Blocking MMS client over TCP or an application-owned stream.
 client = ["std", "mms"]
 # Blocking MMS server for an SCL model, over TCP or an application-owned stream.
-server = ["std", "mms", "scl"]
+server = ["std", "mms", "scl", "dep:socket2"]
 # A durable `LogStore` on redb: the server's log survives a restart.
 log-redb = ["server", "dep:redb"]
 # GOOSE and SV on a live interface: raw Ethernet through `rawether` (Linux AF_PACKET, macOS
@@ -51,6 +55,10 @@ cli = ["std", "pcap", "scl", "goose", "sv", "mms", "client", "server", "log-redb
 roxmltree = { version = "0.21.2", optional = true }
 redb = { version = "4.5", optional = true }
 rawether = { version = "0.2", optional = true }
+hmac = { version = "0.13", optional = true, default-features = false }
+sha2 = { version = "0.11", optional = true, default-features = false }
+# TCP keepalive for the server: std has no setter for it.
+socket2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync"] }
@@ -61,7 +69,7 @@ redb = "4.5"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # The interop peers run as containers.
-testcontainers = { version = "0.28", default-features = false, features = ["blocking"] }
+testcontainers = { version = "0.29", default-features = false, features = ["blocking"] }
 
 [lints.rust]
 # The library forbids unsafe code. The allocation test uses a counting global allocator.
@@ -134,6 +142,11 @@ required-features = ["scl", "goose", "sv"]
 name = "tshark_oracle"
 path = "tests/tshark_oracle.rs"
 required-features = ["goose", "sv", "pcap"]
+
+[[test]]
+name = "interop_fabric"
+path = "tests/interop_fabric.rs"
+required-features = ["client", "server", "goose", "sv"]
 
 [[test]]
 name = "wind_farm"
@@ -214,6 +227,10 @@ required-features = ["scl", "sv", "mms"]
 [[example]]
 name = "server_from_scl"
 required-features = ["client", "server"]
+
+[[example]]
+name = "routable_goose"
+required-features = ["goose", "routable"]
 
 [[example]]
 name = "wind_farm"

@@ -15,9 +15,10 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::ied::{BlockKind, Ied};
-use crate::common::{EntryTime, ReasonCode, TrgOps};
-use crate::proto::data::Value;
+use super::ied::{BlockKind, DATA_ACCESS_DENIED, DATA_ACCESS_NON_EXISTENT, DATA_ACCESS_VALUE_INVALID, Ied};
+use super::rcb::{changed_members, either};
+use crate::common::{EntryTime, Instant, ReasonCode, TrgOps};
+use crate::proto::data::{Typed, Value};
 
 /// How many entries one log keeps before the oldest is dropped.
 pub const DEFAULT_LOG_CAPACITY: usize = 1024;
@@ -351,6 +352,8 @@ struct Control {
     log: String,
     /// SCL `LogControl/@reasonCode`: whether an entry records *why* it was made.
     reason_code: bool,
+    /// When the next integrity entry is due, while the block is enabled and asks for one.
+    integrity_due: Option<Instant>,
 }
 
 /// The log engine over every log control block of an [`Ied`].
@@ -383,7 +386,7 @@ impl Logs {
             .iter()
             .filter(|b| b.kind == BlockKind::Log)
             .filter_map(|b| {
-                let log = ied.value(&alloc::format!("{}$LogRef", b.reference)).and_then(string_of)?;
+                let log = String::from(ied.text(&b.reference, "LogRef")?);
                 // `reasonCode` is an SCL attribute of the control block and not an MMS one,
                 // so it comes from the model rather than from a value a client could write.
                 let reason_code = ied
@@ -394,7 +397,7 @@ impl Logs {
                     .and_then(|ld| ld.logical_nodes.iter().find(|ln| ln.name == b.node))
                     .and_then(|ln| ln.log_controls.iter().find(|lcb| lcb.name == b.name))
                     .is_some_and(|lcb| lcb.reason_code);
-                Some(Control { block: b.reference.clone(), log, reason_code })
+                Some(Control { block: b.reference.clone(), log, reason_code, integrity_due: None })
             })
             .collect();
         let store = Box::new(MemoryLog::for_logs(logs.iter().cloned(), DEFAULT_LOG_CAPACITY));
@@ -440,52 +443,88 @@ impl Logs {
         self.declared.iter().any(|l| l == reference)
     }
 
-    /// Write an entry into every log whose control block asked for what just changed.
+    /// Whether `block` is a log control block this engine serves.
+    pub fn has_block(&self, block: &str) -> bool {
+        self.controls.iter().any(|c| c.block == block)
+    }
+
+    /// A client's write of a log control block attribute: checked, then stored.
+    ///
+    /// A running block is not reconfigured, exactly as a report control block is not, and it
+    /// does not run without a data set the model has: it would claim to log and log nothing.
+    pub fn on_write(&mut self, ied: &mut Ied, block: &str, attribute: &str, value: &Value) -> Result<(), i64> {
+        let control = self.controls.iter_mut().find(|c| c.block == block).ok_or(DATA_ACCESS_NON_EXISTENT)?;
+        let path = alloc::format!("{block}${attribute}");
+        ied.check(&path, value)?;
+        match attribute {
+            "LogEna" => {
+                if value.as_bool() == Some(true) && ied.block_data_set(block).is_none() {
+                    return Err(DATA_ACCESS_VALUE_INVALID);
+                }
+                if value.as_bool() != Some(ied.flag(block, "LogEna")) {
+                    control.integrity_due = None;
+                }
+            }
+            _ if ied.flag(block, "LogEna") => return Err(DATA_ACCESS_DENIED),
+            "DatSet" if value.as_str().is_some_and(|name| !name.is_empty() && ied.data_set(name).is_none()) => return Err(DATA_ACCESS_VALUE_INVALID),
+            _ => {}
+        }
+        ied.set_internal(&path, value.clone())
+    }
+
+    /// Write an entry into every log whose control block asked for what just changed, and the
+    /// integrity entries that are due.
     ///
     /// The trigger evaluation is the report engine's, so a client that configures a log and a
     /// report with the same `TrgOps` gets the same events in both.
-    pub fn commit(&mut self, ied: &mut Ied, dirty: &BTreeMap<String, TrgOps>, wall: EntryTime) {
-        let controls = self.controls.clone();
-        for Control { block, log: log_reference, reason_code } in controls {
-            if !ied.value(&alloc::format!("{block}$LogEna")).and_then(bool_of).unwrap_or(false) {
+    pub fn commit(&mut self, ied: &mut Ied, dirty: &BTreeMap<String, TrgOps>, wall: EntryTime, now: Instant) {
+        for i in 0..self.controls.len() {
+            let Some(control) = self.controls.get_mut(i) else { break };
+            let block = control.block.as_str();
+            let period = if ied.flag(block, "LogEna") { ied.integrity_ms(block) } else { None };
+            // The first period starts when the block is first seen running, whoever enabled it:
+            // a client, the application or the file.
+            let scan = control.integrity_due.is_some_and(|due| now >= due);
+            if scan || period.is_none() || control.integrity_due.is_none() {
+                control.integrity_due = period.map(|ms| now.plus_millis(ms));
+            }
+            if !ied.flag(block, "LogEna") {
                 continue;
             }
-            let Some(data_set) = ied.value(&alloc::format!("{block}$DatSet")).and_then(string_of) else { continue };
-            let Some(ds) = ied.data_set(&data_set).cloned() else { continue };
-            let trg_ops = ied.value(&alloc::format!("{block}$TrgOps")).and_then(TrgOps::from_value).unwrap_or(TrgOps::NONE);
-
-            // A log entry records the data set's **members**, as a report does, through the same
-            // evaluation ([`super::rcb::reason_for`]).
-            let mut values = Vec::new();
-            let mut reason = ReasonCode::NONE;
-            for member in &ds.members {
-                let mut hit = ReasonCode::NONE;
-                for leaf in &member.leaves {
-                    if let Some(trigger) = dirty.get(leaf) {
-                        hit = or_reason(hit, super::rcb::reason_for(*trigger, trg_ops));
-                    }
-                }
-                if !hit.is_empty() {
-                    reason = or_reason(reason, hit);
-                    if let Some(v) = ied.read_reference(&member.reference) {
-                        values.push((member.reference.clone(), v));
-                    }
+            let Some(ds) = ied.block_data_set(block) else { continue };
+            let mut entries: Vec<(ReasonCode, Vec<(String, Value)>)> = Vec::new();
+            let mut changed = (ReasonCode::NONE, Vec::new());
+            for (i, (reason, value)) in changed_members(ied, ds, dirty, ied.trg_ops(block)) {
+                if let Some(member) = ds.members.get(i) {
+                    changed.0 = either(changed.0, reason);
+                    changed.1.push((member.reference.clone(), value));
                 }
             }
-            if values.is_empty() {
-                continue;
+            entries.push(changed);
+            if scan && period.is_some() {
+                let all = ds.members.iter().filter_map(|m| Some((m.reference.clone(), ied.read_reference(&m.reference)?))).collect();
+                entries.push((ReasonCode::NONE.with_integrity(true), all));
             }
-            self.append(ied, &log_reference, values, reason_code.then_some(reason), wall);
+            for (reason, values) in entries.into_iter().filter(|(_, values)| !values.is_empty()) {
+                self.append(ied, i, values, reason, wall);
+            }
         }
     }
 
-    /// Append one entry and update the control blocks that point at this log.
+    /// When this layer next needs [`Logs::commit`].
+    pub fn next_timeout(&self, ied: &Ied) -> Option<Instant> {
+        let due = |c: &Control| (ied.flag(&c.block, "LogEna") && ied.integrity_ms(&c.block).is_some()).then(|| c.integrity_due.unwrap_or(Instant::ZERO));
+        self.controls.iter().filter_map(due).min()
+    }
+
+    /// Append one entry for a control block and update every block that points at its log.
     ///
     /// A store that refuses the entry leaves the bounds where they were and is counted: the
     /// published bounds always describe entries the store actually holds.
-    fn append(&mut self, ied: &mut Ied, log_reference: &str, values: Vec<(String, Value)>, reason: Option<ReasonCode>, occurred: EntryTime) {
-        match self.store.append(log_reference, NewEntry { occurred, values, reason }) {
-            Ok(bounds) => publish(ied, &self.controls, log_reference, bounds),
+    fn append(&mut self, ied: &mut Ied, control: usize, values: Vec<(String, Value)>, reason: ReasonCode, occurred: EntryTime) {
+        let Some(Control { log, reason_code, .. }) = self.controls.get(control) else { return };
+        match self.store.append(log, NewEntry { occurred, values, reason: reason_code.then_some(reason) }) {
+            Ok(bounds) => publish(ied, &self.controls, log, bounds),
             Err(_) => self.failed_appends = self.failed_appends.saturating_add(1),
         }
     }
@@ -517,38 +556,11 @@ impl Logs {
 /// Write `bounds` into every control block that writes into `log`. `OldEnt` moving is how a
 /// client that has been away learns its resume point is gone.
 fn publish(ied: &mut Ied, controls: &[Control], log: &str, bounds: LogBounds) {
-    for Control { block, log: target, .. } in controls {
-        if target != log {
-            continue;
-        }
-        let _ = ied.set_internal(&alloc::format!("{block}$OldEnt"), Value::OctetString(bounds.oldest.0.to_be_bytes().to_vec()));
-        let _ = ied.set_internal(&alloc::format!("{block}$OldEntrTm"), Value::BinaryTime(bounds.oldest.1.to_octets().to_vec()));
-        let _ = ied.set_internal(&alloc::format!("{block}$NewEnt"), Value::OctetString(bounds.newest.0.to_be_bytes().to_vec()));
-        let _ = ied.set_internal(&alloc::format!("{block}$NewEntrTm"), Value::BinaryTime(bounds.newest.1.to_octets().to_vec()));
-    }
-}
-
-/// Bitwise-or of two reason codes.
-fn or_reason(a: ReasonCode, b: ReasonCode) -> ReasonCode {
-    let (_, mut left) = a.to_bit_string();
-    let (_, right) = b.to_bit_string();
-    for (l, r) in left.iter_mut().zip(&right) {
-        *l |= *r;
-    }
-    ReasonCode::from_bit_string(&left)
-}
-
-fn bool_of(v: &Value) -> Option<bool> {
-    match v {
-        Value::Boolean(b) => Some(*b),
-        _ => None,
-    }
-}
-
-fn string_of(v: &Value) -> Option<String> {
-    match v {
-        Value::VisibleString(s) | Value::MmsString(s) => (!s.is_empty()).then(|| s.clone()),
-        _ => None,
+    for Control { block, .. } in controls.iter().filter(|c| c.log == log) {
+        ied.put(block, "OldEnt", Value::OctetString(bounds.oldest.0.to_be_bytes().to_vec()));
+        ied.put(block, "OldEntrTm", Value::BinaryTime(bounds.oldest.1.to_octets().to_vec()));
+        ied.put(block, "NewEnt", Value::OctetString(bounds.newest.0.to_be_bytes().to_vec()));
+        ied.put(block, "NewEntrTm", Value::BinaryTime(bounds.newest.1.to_octets().to_vec()));
     }
 }
 
@@ -597,7 +609,7 @@ mod tests {
         let before = ied.value("IED1LD0/LLN0$LG$lcb01$NewEnt").cloned();
         ied.set_internal("IED1LD0/PTRC1$ST$Tr$general", Value::Boolean(true)).expect("set");
         let dirty: BTreeMap<String, TrgOps> = [(String::from("IED1LD0/PTRC1$ST$Tr$general"), TrgOps::NONE.with_data_change(true))].into_iter().collect();
-        logs.commit(&mut ied, &dirty, EntryTime { millis_of_day: 1000, days_since_1984: 15_000 });
+        logs.commit(&mut ied, &dirty, EntryTime { millis_of_day: 1000, days_since_1984: 15_000 }, Instant::ZERO);
         assert_eq!(logs.failed_appends(), 1, "the refused entry is counted");
         assert_eq!(ied.value("IED1LD0/LLN0$LG$lcb01$NewEnt").cloned(), before, "and NewEnt did not move");
     }

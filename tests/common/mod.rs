@@ -466,7 +466,7 @@ mod mms_server {
                     control_object: oper,
                     error: ControlError::Unknown,
                     origin: request.origin.clone(),
-                    ctl_num: request.ctl_num,
+                    ctl_num: request.ctl_num.unwrap_or(0),
                     add_cause: cause,
                 };
                 let item = format!("{CONTROL}$Oper");
@@ -710,6 +710,7 @@ mod mms_server {
                     s.selected = true;
                     Some(Value::VisibleString(format!("{LD}/{CONTROL}")))
                 }
+                Some(item) if item.ends_with("$ctlModel") => Some(Value::Integer(if s.behaviour.enhanced_control { 3 } else { 1 })),
                 // Anything else is a measurement.
                 _ => Some(Value::Float32(1.5)),
             });
@@ -784,7 +785,7 @@ mod mms_server {
         {
             if s.behaviour.stale_termination {
                 let mut other = request.clone();
-                other.ctl_num = request.ctl_num.wrapping_add(100);
+                other.ctl_num = request.ctl_num.map(|n| n.wrapping_add(100));
                 send_termination(s, &other, None);
             }
             send_termination(s, &request, s.behaviour.refuse_control);

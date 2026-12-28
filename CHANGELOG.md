@@ -12,6 +12,92 @@ matter to a device on the other end of a substation LAN rather than to a compile
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-28
+
+### Security
+
+- **The server carried out requests from a client that never associated.** A `Write` sent as the first octets of a TCP connection, including a control, was executed with no handshake and without the ACSE password. Affected: `iec61850-kit` 0.5.0 to 0.9.0 and, under its old name, `iec61850-rs` 0.1.0 to 0.4.1, which gets no fix. Until you update, let only trusted hosts reach the MMS port.
+- A connection that never completes its handshake, or repeats its connect request, is closed after `connect_timeout_ms`.
+- `ServerConfig::max_command_age` refuses a command that was held back or recorded and sent again. It is off by default because it needs synchronised clocks; see [SECURITY.md](SECURITY.md).
+- A client that stops reading is disconnected after `ServerConfig::write_timeout`; before, it kept its slot for ever. TCP keepalive ends the association of a peer that is gone.
+- A client can no longer write a whole control block as one structure, which skipped the rule of each attribute, or confirm a setting group that another client left half edited.
+- A text or octet string longer than its declared type is refused. Before, one client could store a `RptID` that no report had room for.
+- `ied` shows control characters in received names as `\u{1b}`. Before, a frame on the LAN could rewrite the operator's terminal.
+- A peer that states an MMS PDU size below 128 octets is refused, in both roles.
+
+### Added
+
+- A control hook can answer `Execution::Pending` for a process that takes time; `ServerHandle::complete_control` then ends the command. A command nobody ends within `operTimeout` ends with `TimeLimitOver`.
+- Routable GOOSE and Sampled Values over UDP (IEC TR 61850-90-5) with the `routable` feature: both session versions, HMAC-SHA256 and replay protection. Start with `cargo run --features routable --example routable_goose`.
+- `Client::write_many` writes several attributes in one request, with a result for each.
+- `ClientConfig::unsolicited_capacity` sets how many reports are kept while the application is busy; `Client::unsolicited_dropped` counts the ones that did not fit.
+- `TypeSpec::select` finds the type of an array element or a component.
+- `ied --json` prints one JSON object per line for `mms browse|read|report`, `goose sniff`, `sv monitor` and `scl validate`.
+- `Quality::to_sv_word` and `from_sv_word` convert the quality word of a sampled value.
+- `scl::validate` warns about what a control block asks for and the crate does not send (`fixedOffs`, `SmvOpts`), and refuses two IEDs with one name.
+- `goose::SubscriberConfig::max_time_allowed_to_live_ms` (120 s) limits how long one frame can keep a state alive.
+
+### Changed
+
+Behaviour:
+
+- ⚠ **Only an attribute whose SCL type declares `dchg`, `qchg` or `dupd` causes a report or a log entry.** Before, every change did. If reports stop, the type template lacks the flag. A general interrogation needs `TrgOps.gi`.
+- ⚠ **The quality of a sampled value was sent and read mirrored.** An invalid sample left as `0x40000000` instead of `0x00000002`, and an invalid sample from another device read as good. Update both ends if both run this crate.
+- ⚠ A second command on an object that is still being operated is refused with `CommandAlreadyInExecution`, and an `Oper` that differs from its `SBOw` with `InconsistentParameters`.
+- ⚠ Each `Control::execute` uses a new `ctlNum` unless you set one with `Control::ctl_num`.
+- ⚠ Both ends use the smaller of the two PDU sizes. Before, the server kept the size the client asked for.
+- `Control::execute` fails when it cannot read `ctlModel`. Before, it assumed direct control and could report success for a refused command. If the server does not publish the attribute, set the model with `Control::model`.
+- A late or repeated sample is dropped and counted in `sv::StreamState`; before, it was reported as a gap of thousands.
+- `scl` refuses a file whose type templates expand to more than 1,000,000 nodes per IED, and a VLAN identifier or priority that is out of range.
+- `ied` exits with 2 on a wrong command line and names the argument; `ied mu --iface` claims no synchronisation unless you pass `--synch`.
+
+API:
+
+- `ControlHook` returns `Result<Execution, AddCause>`. Answer `Execution::Done` where you answered `Ok(())`.
+- `Server::serve_stream` hands `StreamTimeouts { read, write }` to its callback; set both on your stream.
+- `FileStore::open` returns a `FileReader` and replaces `info` and `read_at`.
+- `Acsi::next_buffered` hands out buffered reports one at a time; `commit` and `on_timeout` no longer return them.
+- `Client::data_set_members` and `read_data_set` take one reference, `LD/LN$name`, as `create_data_set` does.
+- `Client::next_termination_for` takes the object as well as the `ctlNum`. `ControlRequest::ctl_num` and `CommandTermination::ctl_num()` are `Option<u8>`.
+- `Client::next_report`, `next_termination` and `next_unsolicited` return an error on a closed association instead of `Ok(None)`.
+- `goose::Publisher::sq_num` is the number of the last frame sent, not of the next one.
+- `AssociationStats::events_dropped` is gone: at `event_capacity` the association stops reading until events are taken.
+
+### Fixed
+
+Server:
+
+- ⚠ Buffered reports survive a lost connection: an entry counts as sent only after it was written. `BufOvfl` is set once, and only when an entry was really lost.
+- ⚠ `ResvTms`, `PurgeBuf` and resume by `EntryID` follow IEC 61850-7-2; the reserving client is recognised by its address after it reconnects.
+- A change shorter than `BufTm` is reported instead of lost, and integrity periods, logs and timeouts run while no client is connected.
+- ⚠ A request that cannot be decoded is answered with a reject, and an answer that does not fit the client's PDU with an error. Before, the client waited for its timeout. Logs, directories and files are cut into pages that fit.
+- ⚠ A `Read` with `specificationWithResult` is answered with the specification, and `servicesSupported` includes `obtainFile`, `conclude` and `cancel`.
+- A file that is replaced during a transfer is no longer spliced, and one received with `SetFile` survives a crash right after the answer.
+- A data set that a control block uses cannot be deleted.
+- `Server::run` goes on after a failed `accept` or thread start.
+
+Client:
+
+- ⚠ `Client::release` sends the MMS `Conclude` that IEC 61850-8-1 asks for before it closes the session.
+- ⚠ `read_data_set` sets `specificationWithResult`, without which IEC61850bean refuses the read.
+- An answer is no longer lost when many reports arrive with it, or when the server hangs up right after sending it.
+- A command termination for another object with the same `ctlNum` is no longer taken for this command's.
+- `edit_setting_group` no longer confirms the group when the answer to a write lacks results.
+- `create_data_set`, `edit_setting_group` and `variable_type` keep an array index instead of dropping it.
+- Timeouts hold when the peer stops reading or keeps sending reports.
+- `reconnect` closes the old connection before it dials, and `enable_rcb` can take over an unbuffered block that a server freed but left enabled.
+- A refusal inside a session REFUSE is reported with its ACSE or presentation reason.
+
+GOOSE, Sampled Values, SCL and `ied`:
+
+- A sampled-value data set may name whole data objects (`doName="Amp" fc="MX"`), as 9-2LE files do. Before, such a stream could be neither decoded nor served.
+- ⚠ A sampled-value publisher stamps `refrTm` in every ASDU. A served control block sends `datSet` and `smpRate` when `SmvOpts` asks for them, and states in `OptFlds` what it sends.
+- A failed GOOSE `publish` leaves the running state on the wire. Before, the next retransmission carried the refused data.
+- A simulated GOOSE or SV message takes a stream over only after it passes every check.
+- Frames with two VLAN tags are read.
+- SCL: `1` and `0` are read as booleans, `iedName="@"` means the IED itself, and editing `MinTime` or `MaxTime` rewrites the unit with the number.
+- `ied mms sniff` follows each TCP connection on its own, with retransmissions and gaps. The sniffers count what they could not read, and a closed pipe no longer panics.
+
 ## [0.9.0] — 2026-12-05
 
 ### Added
@@ -353,7 +439,9 @@ First release. GOOSE and Sampled Values with sans-IO publishers and subscribers,
 and MMS PDUs, the association state machine in both roles, a blocking MMS client and server,
 SCL loading and validation, pcap tooling and the `ied` command line.
 
-[Unreleased]: https://github.com/hupe1980/iec61850-kit/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/hupe1980/iec61850-kit/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/hupe1980/iec61850-kit/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/hupe1980/iec61850-kit/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/hupe1980/iec61850-kit/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/hupe1980/iec61850-kit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/iec61850-kit/compare/v0.6.0...v0.7.0

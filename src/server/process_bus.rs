@@ -16,7 +16,7 @@
 //!   the file, a client cannot write them, and writing `true` to an enabled block restarts
 //!   nothing.
 //! - A block whose data set cannot be published (an address missing from the file, a member
-//!   that is not a fixed-width leaf for SV) is known at load, and enabling it is refused.
+//!   without a fixed width for SV) is known at load, and enabling it is refused.
 //! - Every frame a publisher produces is copied into a bounded outbox at once, so a second
 //!   tick or commit before the frames are sent cannot overwrite one; a frame the full outbox
 //!   cannot take is counted ([`Publishers::dropped`]), never silently lost.
@@ -43,7 +43,8 @@ struct Entry {
     #[cfg_attr(not(any(feature = "goose", feature = "sv")), allow(dead_code))]
     model_ref: String,
     kind: BlockKind,
-    /// The data-set members, in order, as full MMS references.
+    /// The data-set members, in order, as full MMS references — for sampled values, the leaves
+    /// they stand for, one per channel.
     members: Vec<String>,
     /// Why the block cannot publish, when it cannot.
     refusal: Option<&'static str>,
@@ -138,7 +139,10 @@ impl Publishers {
                 continue;
             }
             let model_ref = alloc::format!("{}/{}.{}", block.domain, block.node, block.name);
-            let members = block.data_set.as_deref().and_then(|ds| ied.data_set(ds)).map(super::ied::ServedDataSet::references).unwrap_or_default();
+            let mut members = block.data_set.as_deref().and_then(|ds| ied.data_set(ds)).map(super::ied::ServedDataSet::references).unwrap_or_default();
+            if block.kind == BlockKind::SampledValue {
+                members = members.iter().flat_map(|m| ied.leaves_of(m)).collect();
+            }
             let mut entry = Entry { reference: block.reference.clone(), model_ref, kind: block.kind, members, refusal: None, state: State::Disabled };
             entry.refusal = check(ied, block.kind, &entry);
             entries.push(entry);
@@ -184,13 +188,6 @@ impl Publishers {
     /// Whether the block at `reference` (`IED1LD0/LLN0$GO$gcbTrip`) can be enabled, and why not.
     pub fn refusal(&self, reference: &str) -> Option<&'static str> {
         self.entries.iter().find(|e| e.reference == reference).and_then(|e| e.refusal)
-    }
-
-    /// Whether any enabled block publishes the data set at `reference`.
-    pub fn publishes_data_set(&self, ied: &Ied, reference: &str) -> bool {
-        ied.blocks()
-            .iter()
-            .any(|b| b.data_set.as_deref() == Some(reference) && self.entries.iter().any(|e| e.reference == b.reference && !matches!(e.state, State::Disabled)))
     }
 
     /// Blocks currently publishing.
@@ -308,7 +305,9 @@ fn check(ied: &Ied, kind: BlockKind, e: &Entry) -> Option<&'static str> {
             if ied.model.sv_publisher_config(&e.model_ref, MacAddr([0; 6]), DEFAULT_NOMINAL_HZ).is_err() {
                 return Some("the sampled-value control block has no address, rate or fixed-width data set in the file");
             }
-            sv_layout(ied, &e.model_ref).is_none().then_some("the data set has no fixed sampled-value layout")
+            sv_layout(ied, &e.model_ref)
+                .is_none_or(|layout| layout.channels().len() != e.members.len())
+                .then_some("the data set has no fixed sampled-value layout")
         }
         _ => Some("publishing this kind of block is not built into this configuration"),
     }
@@ -370,8 +369,8 @@ fn sv_layout(ied: &Ied, model_ref: &str) -> Option<crate::proto::sv::SampleLayou
     ied.model.sv_sample_layout(&ld.name, ds)
 }
 
-/// Encode the members' current values into `sample` through `layout`, channel `i` being
-/// member `i`.
+/// Encode the leaves' current values into `sample` through `layout`, channel `i` being
+/// leaf `i`.
 #[cfg(feature = "sv")]
 fn write_sample(ied: &Ied, members: &[String], layout: &crate::proto::sv::SampleLayout, sample: &mut [u8]) -> crate::Result<()> {
     use crate::proto::sv::{ChannelType, ChannelValue};
@@ -384,11 +383,7 @@ fn write_sample(ied: &Ied, members: &[String], layout: &crate::proto::sv::Sample
             (ChannelType::Unsigned(_), Value::Integer(n)) if n >= 0 => ChannelValue::Unsigned(n as u64),
             (ChannelType::Float32 | ChannelType::Float64, Value::Float32(f)) => ChannelValue::Float(f64::from(f)),
             (ChannelType::Float32 | ChannelType::Float64, Value::Float64(f)) => ChannelValue::Float(f),
-            (ChannelType::Quality, Value::BitString { bytes, .. }) => {
-                let b0 = bytes.first().copied().unwrap_or(0);
-                let b1 = bytes.get(1).copied().unwrap_or(0);
-                ChannelValue::Quality(crate::common::Quality::from_bits_msb((u32::from(b0) << 24) | (u32::from(b1) << 16)))
-            }
+            (ChannelType::Quality, Value::BitString { bytes, .. }) => ChannelValue::Quality(crate::common::Quality::from_octets(&bytes)),
             (ChannelType::Timestamp, Value::UtcTime(t)) => ChannelValue::Timestamp(t),
             _ => return Err(crate::Error::InvalidValue("a data-set member does not match its sampled-value channel")),
         };

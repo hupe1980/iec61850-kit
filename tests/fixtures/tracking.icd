@@ -64,7 +64,7 @@
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
       <DA name="originatorID" fc="SR" bType="Octet64"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
     </DOType>
     <!-- Table 29: the unbuffered report control block's own attributes, lower-cased. -->
     <DOType id="UTS_T" cdc="UTS">
@@ -72,7 +72,7 @@
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
       <DA name="originatorID" fc="SR" bType="Octet64"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="rptID" fc="SR" bType="VisString129"/>
       <DA name="rptEna" fc="SR" bType="BOOLEAN"/>
       <DA name="datSet" fc="SR" bType="ObjRef"/>
@@ -87,7 +87,7 @@
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
       <DA name="originatorID" fc="SR" bType="Octet64"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="rptID" fc="SR" bType="VisString129"/>
       <DA name="rptEna" fc="SR" bType="BOOLEAN"/>
       <DA name="datSet" fc="SR" bType="ObjRef"/>
@@ -109,7 +109,7 @@
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
       <DA name="originatorID" fc="SR" bType="Octet64"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="logEna" fc="SR" bType="BOOLEAN"/>
       <DA name="datSet" fc="SR" bType="ObjRef"/>
       <DA name="trgOps" fc="SR" bType="TrgOps"/>
@@ -123,7 +123,7 @@
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
       <DA name="originatorID" fc="SR" bType="Octet64"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="rangeStartTime" fc="SR" bType="EntryTime"/>
       <DA name="rangeStopTime" fc="SR" bType="EntryTime"/>
       <DA name="entryID" fc="SR" bType="EntryID"/>
@@ -134,7 +134,7 @@
       <DA name="objRef" fc="SR" bType="ObjRef"/>
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="numOfSG" fc="SR" bType="INT8U"/>
       <DA name="actSG" fc="SR" bType="INT8U"/>
       <DA name="editSG" fc="SR" bType="INT8U"/>
@@ -145,7 +145,7 @@
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
       <DA name="originatorID" fc="SR" bType="Octet64"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="ctlVal" fc="SR" bType="Dbpos"/>
       <DA name="origin" fc="SR" bType="Struct" type="Originator_T"/>
       <DA name="ctlNum" fc="SR" bType="INT8U"/>
@@ -164,13 +164,13 @@
       <DA name="objRef" fc="SR" bType="ObjRef"/>
       <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
       <DA name="errorCode" fc="SR" bType="Enum" type="ServiceError_E"/>
-      <DA name="t" fc="SR" bType="Timestamp"/>
+      <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>
       <DA name="ctlVal" fc="SR" bType="BOOLEAN"/>
       <DA name="ctlNum" fc="SR" bType="INT8U"/>
     </DOType>
     <DOType id="SPC_T" cdc="SPC">
-      <DA name="stVal" fc="ST" bType="BOOLEAN"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="BOOLEAN" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
       <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/>
       <DA name="Oper" fc="CO" bType="Struct" type="OperBool_T"/>
@@ -185,8 +185,8 @@
     </DAType>
 
     <DOType id="DPC_T" cdc="DPC">
-      <DA name="stVal" fc="ST" bType="Dbpos"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Dbpos" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
       <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/>
       <DA name="Oper" fc="CO" bType="Struct" type="Oper_T"/>

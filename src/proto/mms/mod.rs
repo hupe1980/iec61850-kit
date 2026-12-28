@@ -1642,6 +1642,18 @@ impl<'a> Mms<'a> {
         first.integer_i64().ok()
     }
 
+    /// Whether `buf` is tagged as a `confirmed-RequestPDU`, or as no PDU type at all.
+    ///
+    /// Both leave a peer waiting for something this end could not read.
+    pub(crate) fn is_request(buf: &[u8]) -> bool {
+        Cursor::new(buf).next_required().map_or(true, |t| t.tag.class != Class::Context || !(1..=13).contains(&t.tag.number))
+    }
+
+    /// Whether `buf` is tagged as a `confirmed-ResponsePDU` or a `confirmed-ErrorPDU`.
+    pub(crate) fn is_answer(buf: &[u8]) -> bool {
+        Cursor::new(buf).next_required().is_ok_and(|t| t.tag.class == Class::Context && matches!(t.tag.number, 1 | 2))
+    }
+
     /// Decode an MMS PDU, enforcing `limits` on the lists inside it.
     pub fn parse(buf: &'a [u8], limits: &Limits) -> Result<Mms<'a>> {
         let top = Cursor::new(buf).next_required()?;

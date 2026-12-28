@@ -1,32 +1,32 @@
-# Interop peers and disagreements
+# Interop peers
 
-The stacks `tests/interop.rs` runs this crate against, and every place they and this crate
-disagreed. A row is either **this crate's** — fixed, with the test that keeps it fixed — or
-**the peer's**, with the evidence; a peer's row says how the test copes with it.
+The stacks this crate is tested against, and where each deviates from IEC 61850 or from its own
+documentation. The results per peer are in the
+[verification guide](https://hupe1980.github.io/iec61850-kit/docs/verification/#five-other-stacks-in-both-roles).
 
-| Peer | Version | Roles | Image |
+| Peer | Version | `tests/interop.rs` (built here) | `tests/interop_fabric.rs` ([iec61850-interop](https://github.com/otfabric/iec61850-interop) v1.8.1 images) |
 |---|---|---|---|
-| libiec61850 (C) | 1.6.2.1 | client and server on the station bus; GOOSE and SV publisher and subscriber | `libiec61850/Dockerfile` |
-| IEC61850bean (Java) | 1.9.0 | client and server on the station bus | `iec61850bean/Dockerfile` |
-| csp0924 `iec61850-*` (Rust) | 0.4.0 | client and server on the station bus | `csp0924/Dockerfile` |
+| libiec61850 (C) | 1.6.3 | `libiec61850/Dockerfile` | yes |
+| IEC61850bean (Java) | 1.9.0 | `iec61850bean/Dockerfile` | yes |
+| csp0924 `iec61850-*` (Rust) | 0.4.0; the image has 1 commit more | `csp0924/Dockerfile` | yes |
+| dscsystems go-iec61850 (Go) | 0.12.0 | no | yes |
+| cB-Sigma iec61850 and iec61850-sim (Go) | 0.1.0 | no | yes |
 
-## Disagreements
+## Known deviations
 
-| Date | Peer | Scenario | What | Whose | Evidence / test |
-|---|---|---|---|---|---|
-| 2026-11-09 | IEC61850bean 1.9.0 | any association, both directions | With no session selector engineered, this crate sent the Calling and Called Session Selector parameters with length 0 in the session CONNECT and ACCEPT. IEC61850bean reads a selector as a 1-, 2-, 4- or 8-octet number and refused the association (`invalid length for reading numeric value`, `AcseAssociation.extractInteger`). libiec61850 accepts it, so nothing had caught it. | **this crate** — fixed: an empty selector is left out | `an_empty_session_selector_is_left_out_rather_than_sent_empty`; `iec61850bean_client_drives_this_server`, `this_client_drives_an_iec61850bean_server` |
-| 2026-11-09 | IEC61850bean 1.9.0 | this client against its server | Its server does not answer MMS `Identify` at all — no response, no reject — so a client waits out its timeout. ISO 9506 answers an unsupported service with a reject. | the peer's | `ied mms identify` against it: `transport: request timed out`; the test does not call `Identify` on it |
-| 2026-11-09 | libiec61850 1.6.2.1 | its SV publisher example | `SVPublisher_create(NULL, …)` sends to `CONFIG_SV_DEFAULT_DST_ADDRESS`, which is defined as the GOOSE default `01-0C-CD-01-00-01` — outside the SV range `01-0C-CD-04-xx`. A subscriber that admits the SV range drops it. | the peer's | `src/sampled_values/sv_publisher.c`; the test joins that group with `ied sv monitor --group 01-0C-CD-01-00-01`, as a subscriber engineered from an SCD would |
-| 2026-11-09 | libiec61850 1.6.2.1 | its GOOSE examples against its own model | `server_example_goose/simpleIO_direct_control_goose.cid` engineers `gcbAnalogValues` at `APPID` `1000`, which SCL writes in hex (0x1000); its publisher and subscriber examples use decimal 1000 (0x03E8). A publisher that reads the file reaches no subscriber that hard-codes the example's number. | the peer's | the test re-engineers the block at `03E8` with `ied scl edit … gse … --appid 03E8` and publishes that |
-| (earlier) | libiec61850 | log control block | IEC 61850-7-2 names the buffer cursor `OldEnt`/`NewEnt`; libiec61850 publishes `OldEntr`/`NewEntr`. | the peer's | this client asks for both: `this_client_reads_a_log_out_of_a_libiec61850_server` |
+When a scenario fails, find out which side is wrong. Fix this crate, or add the peer's deviation
+here with the evidence and what the test does about it.
 
-## Not covered, and why
-
-- **csp0924's server, beyond browse and read.** It builds its namespace from the SCL file but
-  registers report control blocks and control objects in code rather than from the file, so a
-  served file's blocks are not there to drive. `this_client_drives_a_csp0924_server` covers
-  directory, read and type discovery.
-- **libiec61850 built natively on macOS.** Its clients built on a Mac failed to associate with
-  this crate's server; the same clients built in the container associate and pass every
-  scenario, on the same Mac, against the same server. The difference is the host build, not
-  the protocol, and the suite no longer depends on a native build.
+| Peer | Where | What it does | What the test does |
+|---|---|---|---|
+| IEC61850bean | server, `Identify` | Sends neither a response nor a reject, so a client waits for its timeout. | Does not call it. |
+| IEC61850bean | server, `SBOw` | Lists it in the namespace and refuses the write with `object-access-unsupported`. | Asserts the refusal. |
+| IEC61850bean | server, `Conclude` | Cannot decode it: its BER reader fails on an empty element at the end of a PDU (`BerAny.decode`). The release ends with the connection. | Asserts it (`concludes: false`). |
+| IEC61850bean | server, a report block whose client left | Frees the block but leaves `RptEna` true, which only an owner may clear. | Takes the block over; the client reserves it and tries again. |
+| IEC61850bean | server, `OptFlds` | Checks the stored value instead of the written one, so after a write that names a field it lacks, every later write is refused. | Leaves `OptFlds` alone the second time. |
+| libiec61850 | SV publisher example | Sends to the GOOSE default address `01-0C-CD-01-00-01`, outside the SV range. | Joins that group with `--group`. |
+| libiec61850 | GOOSE examples | Its SCL file says `APPID` `1000`, which is hexadecimal; its programs use decimal 1000 (`03E8`). | Engineers the block at `03E8`. |
+| libiec61850 | log control block | Names the cursor `OldEntr`/`NewEntr`; IEC 61850-7-2 says `OldEnt`/`NewEnt`. | The client asks for both. |
+| libiec61850 before 1.6.3 | R-GOOSE and R-SV | Counts the APDU length field's own two octets when it sends and not when it reads. | The receiver reads both forms. |
+| libiec61850, dscsystems | R-GOOSE and R-SV | Fill the session header's length indicators differently; the example in IEC TR 61850-90-5 Annex G allows both. | The receiver does not rely on them. |
+| csp0924 | server | Registers report control blocks and controls in code, not from the SCL file. | `tests/interop.rs` covers directories, reads and type discovery only. |

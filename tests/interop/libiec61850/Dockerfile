@@ -2,8 +2,8 @@
 # clients, and its GOOSE and SV publishers and subscribers. Pinned to a release and checked by
 # SHA-256 before a byte of it is compiled; built for whichever architecture Docker runs on.
 FROM debian:bookworm-slim AS build
-ARG LIBIEC61850_VERSION=1.6.2.1
-ARG LIBIEC61850_SHA256=a0c970b00ccd8dd1145c2a7f5369a58ea0916cc2dbcbcbfe9ba0975e72afb514
+ARG LIBIEC61850_VERSION=1.6.3
+ARG LIBIEC61850_SHA256=3998fcf3045c67289d40fe4d2d0f68d3861d07c49dd09c64514c66bb2334701a
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential ca-certificates curl libsqlite3-dev \
  && rm -rf /var/lib/apt/lists/*

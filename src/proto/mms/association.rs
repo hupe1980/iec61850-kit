@@ -32,12 +32,20 @@ use alloc::vec::Vec;
 
 use super::{ConfirmedRequest, ConfirmedResponse, Initiate, Mms, ServiceError, service_error};
 use crate::ber::{Cursor, Encoder, Tag};
-use crate::common::{Error, EventQueue, Instant, Limits, Result};
+use crate::common::{Error, Instant, Limits, Result};
 use crate::proto::osi::acse::{self, Apdu, Associate};
 use crate::proto::osi::cotp::{self, Tpdu, Tsel};
 use crate::proto::osi::presentation::{ContextDefinition, ContextResult, Cp, Pdv, Ppdu, RESULT_ACCEPTANCE};
 use crate::proto::osi::session::{self, Spdu};
 use crate::proto::osi::{Oid, oid, tpkt};
+
+/// The smallest PDU size a peer may state. Below this not even an error with its diagnostics
+/// is sure to fit, and a zero or negative size means nothing at all.
+const MIN_PDU: i64 = 128;
+
+/// ACSE service-user diagnostics (X.227 `Associate-source-diagnostic`).
+const NO_REASON_GIVEN: u8 = 1;
+const AUTHENTICATION_FAILURE: u8 = 13;
 
 /// The presentation context identifier ACSE travels in, per IEC 61850-8-1.
 pub const ACSE_CONTEXT: u16 = 1;
@@ -141,7 +149,11 @@ pub struct AssociationConfig {
     pub max_tsdu: usize,
     /// Decode limits applied to every PDU.
     pub limits: Limits,
-    /// Events buffered for the application.
+    /// Events held before the association stops reading ahead.
+    ///
+    /// Nothing is ever dropped: once this many events wait, the octets behind them stay
+    /// undecoded until [`Association::poll_event`] makes room. Drain the events before feeding
+    /// more octets, and what the association holds is bounded by what one read delivers.
     pub event_capacity: usize,
 }
 
@@ -169,7 +181,7 @@ impl Default for AssociationConfig {
 /// What the two ends agreed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Negotiated {
-    /// The largest MMS PDU the peer will accept — the ceiling on what this end may send.
+    /// The largest MMS PDU agreed in `Initiate` — the ceiling on what this end may send.
     pub max_pdu: usize,
     /// Confirmed requests the peer accepts outstanding.
     pub max_outstanding: usize,
@@ -208,7 +220,8 @@ pub enum AssociationEvent {
     Refused {
         /// `cotp`, `session`, `presentation`, `acse` or `mms`.
         layer: &'static str,
-        /// The reason or result code, when the refusal carried one.
+        /// The reason or result code, when the refusal carried one. At `acse` it is the
+        /// diagnostic, e.g. 13 for `authentication-failure`.
         code: Option<i64>,
     },
     /// A `confirmed-ResponsePDU` or `confirmed-ErrorPDU` answering a request this end made.
@@ -297,8 +310,6 @@ pub struct AssociationStats {
     pub packets_sent: u64,
     /// TPKT packets received.
     pub packets_received: u64,
-    /// Events dropped because the application was not draining the queue.
-    pub events_dropped: u64,
 }
 
 /// Where the handshake has got to.
@@ -331,7 +342,9 @@ pub struct Association {
     out: VecDeque<Vec<u8>>,
     /// The buffer [`Association::poll_transmit`] currently lends out.
     current: Vec<u8>,
-    events: EventQueue<AssociationEvent>,
+    events: VecDeque<AssociationEvent>,
+    /// The time of the last input, for packets decoded later from [`Association::poll_event`].
+    now: Instant,
     stats: AssociationStats,
     /// Outstanding confirmed requests and when each stops being worth waiting for.
     outstanding: BTreeMap<i64, Instant>,
@@ -339,8 +352,8 @@ pub struct Association {
     negotiated: Option<Negotiated>,
     /// Deadline for the handshake, dropped once the association is up.
     connect_deadline: Option<Instant>,
-    /// The MMS `Initiate` the server received, kept so the response can echo a sane answer.
-    peer_max_pdu: usize,
+    /// The negotiated `localDetail`: the largest PDU this end may send.
+    max_pdu: usize,
     /// Octets of user data one DT TPDU may carry, once the CC has been seen.
     tpdu_data: usize,
     /// The presentation context ACSE was negotiated into. The identifiers in a CP are the
@@ -386,7 +399,6 @@ impl Association {
     }
 
     fn new(cfg: AssociationConfig, role: Role) -> Association {
-        let events = EventQueue::new(cfg.event_capacity);
         let reassembler = cotp::Reassembler::new(cfg.max_tsdu);
         let tpdu_data = cotp::tpdu_size(cfg.tpdu_size_exp).saturating_sub(3);
         Association {
@@ -397,13 +409,14 @@ impl Association {
             reassembler,
             out: VecDeque::new(),
             current: Vec::new(),
-            events,
+            events: VecDeque::new(),
+            now: Instant::ZERO,
             stats: AssociationStats::default(),
             outstanding: BTreeMap::new(),
             next_invoke: 1,
             negotiated: None,
             connect_deadline: None,
-            peer_max_pdu: 0,
+            max_pdu: 0,
             tpdu_data,
             acse_context: ACSE_CONTEXT,
             mms_context: MMS_CONTEXT,
@@ -463,28 +476,37 @@ impl Association {
         if matches!(self.state, State::Closed) {
             return;
         }
+        self.now = now;
         self.reader.push(bytes);
-        loop {
+        self.decode_buffered();
+    }
+
+    /// Decode the packets already received, as far as the event queue has room.
+    fn decode_buffered(&mut self) {
+        while self.events.len() < self.cfg.event_capacity.max(1) && !matches!(self.state, State::Closed) {
             let tpdu = match self.reader.next_tpdu() {
                 Ok(Some(t)) => t.to_vec(),
                 Ok(None) => return,
                 Err(_) => return self.close(CloseReason::ProtocolError),
             };
             self.stats.packets_received = self.stats.packets_received.saturating_add(1);
-            if let Err(e) = self.on_tpdu(now, &tpdu) {
+            if let Err(e) = self.on_tpdu(self.now, &tpdu) {
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 self.emit(AssociationEvent::Malformed { invoke_id: None, error: e });
                 self.close(CloseReason::ProtocolError);
-                return;
-            }
-            if matches!(self.state, State::Closed) {
-                return;
             }
         }
     }
 
     /// Time passed: expire the handshake and any request that went unanswered.
+    ///
+    /// A server's handshake deadline starts at the first call, so a peer that connects and
+    /// sends nothing is given up on like one that stops halfway.
     pub fn on_timeout(&mut self, now: Instant) {
+        self.now = now;
+        if self.role == Role::Server && self.state == State::Idle && self.connect_deadline.is_none() {
+            self.arm_connect_deadline(now);
+        }
         if let Some(deadline) = self.connect_deadline
             && now >= deadline
         {
@@ -527,9 +549,9 @@ impl Association {
 
     /// The next event.
     pub fn poll_event(&mut self) -> Option<AssociationEvent> {
-        let e = self.events.pop();
-        self.stats.events_dropped = self.events.dropped();
-        e
+        let event = self.events.pop_front();
+        self.decode_buffered();
+        event.or_else(|| self.events.pop_front())
     }
 
     /// Issue a confirmed request, returning the invoke identifier its answer will carry.
@@ -552,6 +574,14 @@ impl Association {
         self.outstanding.insert(invoke_id, deadline);
         self.stats.requests_sent = self.stats.requests_sent.saturating_add(1);
         Ok(invoke_id)
+    }
+
+    /// Stop waiting for an outstanding request and release its slot.
+    ///
+    /// For a caller with a deadline of its own. An answer that still arrives is handed up as a
+    /// [`AssociationEvent::Response`] nobody is waiting for.
+    pub fn abandon(&mut self, invoke_id: i64) {
+        self.outstanding.remove(&invoke_id);
     }
 
     /// Give an outstanding request a fresh timeout from `now` — for a request whose answer is
@@ -592,7 +622,7 @@ impl Association {
             return Err(Error::InvalidValue("association is not established"));
         }
         let bytes = pdu.to_vec()?;
-        if self.peer_max_pdu > 0 && bytes.len() > self.peer_max_pdu {
+        if bytes.len() > self.max_pdu {
             return Err(Error::LimitExceeded { limit: "peer max PDU", value: bytes.len() });
         }
         let context = self.mms_context;
@@ -608,26 +638,36 @@ impl Association {
         if !matches!(self.state, State::Established) {
             return Err(Error::InvalidValue("association is not established"));
         }
-        if self.peer_max_pdu > 0 && pdu.len() > self.peer_max_pdu {
+        if pdu.len() > self.max_pdu {
             return Err(Error::LimitExceeded { limit: "peer max PDU", value: pdu.len() });
         }
         let context = self.mms_context;
         self.send_user_data(context, pdu)
     }
 
-    /// Release the association in an orderly way: an ACSE RLRQ inside a session FINISH.
+    /// Release the association in an orderly way: an MMS `Conclude`, then, once the peer agrees,
+    /// an ACSE RLRQ inside a session FINISH.
+    ///
+    /// The `Conclude` is what IEC 61850-8-1 maps the ACSI Release service to, and the only one
+    /// of the two that every server in this profile understands. The association is over when
+    /// the peer agrees: nothing useful can follow the FINISH, so its answer is not waited for.
     pub fn release(&mut self, now: Instant) -> Result<()> {
         if !matches!(self.state, State::Established) {
             return Err(Error::InvalidValue("association is not established"));
         }
+        self.send_pdu_unchecked(&Mms::ConcludeRequest)?;
+        self.state = State::Releasing;
+        self.connect_deadline = Some(now.plus_millis(self.cfg.connect_timeout_ms));
+        Ok(())
+    }
+
+    /// The session-level half of a release, after the peer agreed to the `Conclude`.
+    fn send_finish(&mut self) -> Result<()> {
         let rlrq = Apdu::Release(Some(0)).to_vec()?;
         let ppdu = Ppdu::UserData(alloc::vec![Pdv::single(self.acse_context, &rlrq)]).to_vec()?;
         let mut spdu = Vec::new();
         Spdu::Finish(&ppdu).write(&mut spdu)?;
-        self.send_tsdu(&spdu)?;
-        self.state = State::Releasing;
-        self.connect_deadline = Some(now.plus_millis(self.cfg.connect_timeout_ms));
-        Ok(())
+        self.send_tsdu(&spdu)
     }
 
     /// Abort immediately: a COTP disconnect request, and the association is over.
@@ -654,7 +694,8 @@ impl Association {
             Tpdu::ConnectionRequest(c) => self.on_connection_request(now, &c),
             Tpdu::ConnectionConfirm(c) => self.on_connection_confirm(&c),
             Tpdu::DisconnectRequest { .. } => {
-                self.close(CloseReason::Aborted);
+                // A server that answers a `Conclude` by hanging up has still concluded.
+                self.close(if self.state == State::Releasing { CloseReason::Released } else { CloseReason::Aborted });
                 Ok(())
             }
             Tpdu::Data { eot, payload } => {
@@ -677,7 +718,9 @@ impl Association {
     }
 
     fn on_connection_request(&mut self, now: Instant, c: &cotp::Connect) -> Result<()> {
-        if self.role != Role::Server {
+        // One connection request per transport connection: a second one would reset a running
+        // association, or restart the handshake deadline for ever.
+        if self.role != Role::Server || self.state != State::Idle {
             self.close(CloseReason::ProtocolError);
             return Ok(());
         }
@@ -697,7 +740,9 @@ impl Association {
         Tpdu::ConnectionConfirm(cc).write(&mut body)?;
         self.queue_tpkt(&body)?;
         self.state = State::Associating;
-        self.arm_connect_deadline(now);
+        if self.connect_deadline.is_none() {
+            self.arm_connect_deadline(now);
+        }
         Ok(())
     }
 
@@ -714,11 +759,27 @@ impl Association {
     }
 
     fn on_tsdu(&mut self, tsdu: &[u8]) -> Result<()> {
-        match Spdu::parse(tsdu)? {
+        let spdu = Spdu::parse(tsdu)?;
+        // The gate the whole association stands behind. The password, the negotiated sizes and
+        // the peer's identity are all settled by the handshake, so no user data may be looked
+        // at before it: a peer that skips the handshake would otherwise skip the password.
+        let expected = match spdu {
+            Spdu::Connect(_) => self.role == Role::Server && self.state == State::Associating,
+            Spdu::Accept(_) | Spdu::Refuse { .. } => self.role == Role::Client && self.state == State::Associating,
+            Spdu::DataTransfer(_) | Spdu::Finish(_) | Spdu::Disconnect(_) => matches!(self.state, State::Established | State::Releasing),
+            Spdu::Abort(_) | Spdu::AbortAccept => true,
+            Spdu::Other { .. } => false,
+        };
+        if !expected {
+            self.close(CloseReason::ProtocolError);
+            return Ok(());
+        }
+        match spdu {
             Spdu::Connect(c) => self.on_session_connect(c.user_data),
             Spdu::Accept(c) => self.on_session_accept(c.user_data),
-            Spdu::Refuse { reason, .. } => {
-                self.emit(AssociationEvent::Refused { layer: "session", code: reason.map(i64::from) });
+            Spdu::Refuse { reason, user_data } => {
+                let refused = self.refusal(user_data).unwrap_or(AssociationEvent::Refused { layer: "session", code: reason.map(i64::from) });
+                self.emit(refused);
                 self.close(CloseReason::Refused);
                 Ok(())
             }
@@ -739,12 +800,22 @@ impl Association {
         }
     }
 
+    /// Why the user of the session refused: the presentation CPR inside a REFUSE, or the ACSE
+    /// answer inside that.
+    fn refusal(&self, ppdu_bytes: &[u8]) -> Option<AssociationEvent> {
+        if ppdu_bytes.is_empty() {
+            return None;
+        }
+        let Ok(Ppdu::Reject(cp)) = Ppdu::parse(ppdu_bytes, true) else { return None };
+        let aare = cp.user_data.iter().find(|p| p.context_id == self.acse_context).and_then(|p| p.values.single());
+        Some(match aare.map(Apdu::parse) {
+            Some(Ok(Apdu::AssociateResponse(a))) => AssociationEvent::Refused { layer: "acse", code: a.diagnostic_code().or(a.result) },
+            _ => AssociationEvent::Refused { layer: "presentation", code: cp.provider_reason },
+        })
+    }
+
     /// Server: the CP with the AARQ and the MMS `Initiate` inside it.
     fn on_session_connect(&mut self, ppdu_bytes: &[u8]) -> Result<()> {
-        if self.role != Role::Server {
-            self.close(CloseReason::ProtocolError);
-            return Ok(());
-        }
         let Ppdu::Connect(cp) = Ppdu::parse(ppdu_bytes, true)? else {
             self.close(CloseReason::ProtocolError);
             return Ok(());
@@ -770,32 +841,44 @@ impl Association {
             None => false,
             Some(expected) => {
                 if !a.authentication_value.and_then(password_of).is_some_and(|given| same_secret(given, expected.as_bytes())) {
-                    self.refuse_associate(&cp, acse_context)?;
-                    self.emit(AssociationEvent::Refused { layer: "acse", code: Some(13) });
+                    self.refuse_associate(&cp, acse_context, AUTHENTICATION_FAILURE)?;
+                    self.emit(AssociationEvent::Refused { layer: "acse", code: Some(i64::from(AUTHENTICATION_FAILURE)) });
                     self.close(CloseReason::Refused);
                     return Ok(());
                 }
                 true
             }
         };
-        self.peer_max_pdu = usize::try_from(init.local_detail.unwrap_or(0)).unwrap_or(0);
+        // `localDetail` negotiates down, and the number sent back is the one that holds.
+        let Some(max_pdu) = self.negotiate_pdu(init.local_detail) else {
+            self.refuse_associate(&cp, acse_context, NO_REASON_GIVEN)?;
+            self.emit(AssociationEvent::Refused { layer: "mms", code: None });
+            self.close(CloseReason::Refused);
+            return Ok(());
+        };
         // The **called** end's budget: how many requests the client agreed this server may
         // have outstanding toward it, capped by what this server negotiated back.
         let mine = usize::try_from(init.max_serv_outstanding_called).unwrap_or(0).clamp(1, usize::from(self.cfg.max_outstanding).max(1));
-        self.answer_associate(&cp, mms_context, acse_context, &init)?;
-        self.established(Negotiated {
-            max_pdu: if self.peer_max_pdu == 0 { self.cfg.max_pdu as usize } else { self.peer_max_pdu },
-            max_outstanding: mine,
-            tpdu_data: self.tpdu_data,
-            mms_context,
-            authenticated,
-        });
+        self.answer_associate(&cp, mms_context, acse_context, &init, max_pdu)?;
+        self.established(Negotiated { max_pdu: self.max_pdu, max_outstanding: mine, tpdu_data: self.tpdu_data, mms_context, authenticated });
         Ok(())
     }
 
-    /// Server: refuse the association at ACSE with `authentication-failure (13)`.
-    fn refuse_associate(&mut self, cp: &Cp<'_>, acse_context: u16) -> Result<()> {
-        let diagnostic = acse::diagnostic_service_user(13);
+    /// Settle the PDU size from what the peer stated: the smaller of the two, or this end's own
+    /// when it stated none. `None` when the peer's size could not carry an answer.
+    fn negotiate_pdu(&mut self, stated: Option<i64>) -> Option<i64> {
+        let mine = i64::from(self.cfg.max_pdu);
+        let agreed = stated.map_or(mine, |n| n.min(mine));
+        if stated.is_some_and(|n| n < MIN_PDU) {
+            return None;
+        }
+        self.max_pdu = usize::try_from(agreed).unwrap_or(usize::MAX);
+        Some(agreed)
+    }
+
+    /// Server: refuse the association at ACSE with a service-user diagnostic.
+    fn refuse_associate(&mut self, cp: &Cp<'_>, acse_context: u16, diagnostic: u8) -> Result<()> {
+        let diagnostic = acse::diagnostic_service_user(diagnostic);
         let aare = Associate {
             protocol_version: Some((7, &[0x80])),
             context_name: Some(Oid::MMS_APPLICATION_CONTEXT),
@@ -822,22 +905,9 @@ impl Association {
 
     /// Client: the CPA with the AARE and the MMS `Initiate` response.
     fn on_session_accept(&mut self, ppdu_bytes: &[u8]) -> Result<()> {
-        if self.role != Role::Client {
+        let Ppdu::Accept(cp) = Ppdu::parse(ppdu_bytes, true)? else {
             self.close(CloseReason::ProtocolError);
             return Ok(());
-        }
-        let ppdu = Ppdu::parse(ppdu_bytes, true)?;
-        let cp = match ppdu {
-            Ppdu::Accept(cp) => cp,
-            Ppdu::Reject(cp) => {
-                self.emit(AssociationEvent::Refused { layer: "presentation", code: cp.provider_reason });
-                self.close(CloseReason::Refused);
-                return Ok(());
-            }
-            _ => {
-                self.close(CloseReason::ProtocolError);
-                return Ok(());
-            }
         };
         if !cp.all_accepted() {
             self.emit(AssociationEvent::Refused { layer: "presentation", code: cp.results.iter().map(|r| r.result).find(|r| *r != RESULT_ACCEPTANCE) });
@@ -852,22 +922,26 @@ impl Association {
             return Ok(());
         };
         if !a.accepted() {
-            self.emit(AssociationEvent::Refused { layer: "acse", code: a.result });
+            self.emit(AssociationEvent::Refused { layer: "acse", code: a.diagnostic_code().or(a.result) });
             self.close(CloseReason::Refused);
             return Ok(());
         }
         let initiate_bytes = a.mms_pdu().ok_or(Error::InvalidValue("AARE carries no Initiate response"))?;
         match Mms::parse(initiate_bytes, &self.cfg.limits)? {
             Mms::InitiateResponse(init) => {
-                self.peer_max_pdu = usize::try_from(init.local_detail.unwrap_or(0)).unwrap_or(0);
+                if self.negotiate_pdu(init.local_detail).is_none() {
+                    self.emit(AssociationEvent::Refused { layer: "mms", code: None });
+                    self.abort();
+                    return Ok(());
+                }
                 // `negotiatedMaxServOutstandingCalling` is what limits the **calling** end —
                 // this one. `…Called` is the server's own budget for requests it may issue
                 // toward us, and taking that number as our own is how a client ends up
                 // sending more requests than the server agreed to answer.
                 let mine = usize::try_from(init.max_serv_outstanding_calling).unwrap_or(0);
                 self.established(Negotiated {
-                    max_pdu: if self.peer_max_pdu == 0 { self.cfg.max_pdu as usize } else { self.peer_max_pdu },
-                    max_outstanding: mine.clamp(1, usize::from(self.cfg.max_outstanding)),
+                    max_pdu: self.max_pdu,
+                    max_outstanding: mine.clamp(1, usize::from(self.cfg.max_outstanding).max(1)),
                     tpdu_data: self.tpdu_data,
                     mms_context: self.mms_context,
                     authenticated: self.cfg.password.is_some(),
@@ -893,6 +967,10 @@ impl Association {
             return Ok(());
         };
         for pdv in pdvs {
+            // A `Conclude` in the same PPDU ended it.
+            if matches!(self.state, State::Closed) {
+                return Ok(());
+            }
             let Some(value) = pdv.values.single() else { continue };
             if pdv.context_id == self.acse_context {
                 // ACSE after the handshake means a release or an abort.
@@ -922,7 +1000,8 @@ impl Association {
                 // An answer we cannot read is still an answer: release the slot it names so
                 // the caller fails now with the reason, not in `request_timeout_ms` with
                 // "the server did not reply".
-                let invoke_id = Mms::peek_invoke_id(bytes).filter(|id| self.outstanding.remove(id).is_some());
+                let invoke_id = if Mms::is_answer(bytes) { Mms::peek_invoke_id(bytes).filter(|id| self.outstanding.remove(id).is_some()) } else { None };
+                self.reject_undecodable(bytes);
                 self.emit(AssociationEvent::Malformed { invoke_id, error });
                 return;
             }
@@ -937,6 +1016,8 @@ impl Association {
                 self.stats.responses_received = self.stats.responses_received.saturating_add(1);
                 AssociationEvent::Response { invoke_id, pdu: bytes.to_vec() }
             }
+            // Once this end has asked to release, nothing it did for the peer could be answered.
+            Mms::ConfirmedRequest { .. } if !self.is_established() => return,
             Mms::ConfirmedRequest { invoke_id, .. } => AssociationEvent::Request { invoke_id: *invoke_id, pdu: bytes.to_vec() },
             Mms::Unconfirmed(_) => {
                 self.stats.reports_received = self.stats.reports_received.saturating_add(1);
@@ -986,13 +1067,39 @@ impl Association {
                 self.close(CloseReason::PeerReleased);
                 return;
             }
-            Mms::ConcludeResponse => {
-                self.close(CloseReason::Released);
+            // Agreed or refused, this end has decided to go; the FINISH says so either way.
+            Mms::ConcludeResponse | Mms::ConcludeError(_) => {
+                if self.state == State::Releasing {
+                    let _ = self.send_finish();
+                    self.close(CloseReason::Released);
+                } else {
+                    // It answers a question nobody asked.
+                    self.close(CloseReason::ProtocolError);
+                }
                 return;
             }
             _ => AssociationEvent::Unconfirmed { pdu: bytes.to_vec() },
         };
         self.emit(event);
+    }
+
+    /// Tell the peer that a PDU it is owed an answer to could not be read.
+    ///
+    /// A request that is met with silence costs its caller the whole request timeout. An
+    /// undecodable answer or reject is never rejected in turn, or two ends that disagree would
+    /// reject each other's rejects for ever.
+    fn reject_undecodable(&mut self, bytes: &[u8]) {
+        use crate::proto::mms::reject::{INVALID_ARGUMENT, INVALID_PDU, Reject};
+        if !Mms::is_request(bytes) {
+            return;
+        }
+        let reject = match Mms::peek_invoke_id(bytes) {
+            Some(id) if (0..=i64::from(u32::MAX)).contains(&id) => Reject::confirmed_request(id, INVALID_ARGUMENT),
+            _ => Reject::pdu_error(INVALID_PDU),
+        };
+        if self.send_pdu_unchecked(&Mms::Reject(reject)).is_ok() {
+            self.stats.rejected = self.stats.rejected.saturating_add(1);
+        }
     }
 
     fn on_peer_finish(&mut self) -> Result<()> {
@@ -1040,8 +1147,7 @@ impl Association {
     }
 
     /// The server's answer: session ACCEPT ▸ presentation CPA ▸ AARE ▸ `Initiate` response.
-    fn answer_associate(&mut self, cp: &Cp<'_>, mms_context: u16, acse_context: u16, peer: &Initiate<'_>) -> Result<()> {
-        let max_pdu = i64::from(self.cfg.max_pdu).min(peer.local_detail.unwrap_or(i64::from(self.cfg.max_pdu)));
+    fn answer_associate(&mut self, cp: &Cp<'_>, mms_context: u16, acse_context: u16, peer: &Initiate<'_>, max_pdu: i64) -> Result<()> {
         let mine = i64::from(self.cfg.max_outstanding);
         let mut init = Initiate::request(max_pdu, mine, PARAMETER_CBB, SERVICES_SUPPORTED);
         // ISO 9506 negotiates *down*, exactly as `localDetail` above does: the negotiated
@@ -1173,8 +1279,7 @@ impl Association {
     }
 
     fn emit(&mut self, event: AssociationEvent) {
-        self.events.push(event);
-        self.stats.events_dropped = self.events.dropped();
+        self.events.push_back(event);
     }
 }
 
@@ -1194,13 +1299,14 @@ const PARAMETER_CBB: (u8, &[u8]) = (5, &[0xF1, 0x00]);
 /// `getVariableAccessAttributes(6)`, `defineNamedVariableList(11)`,
 /// `getNamedVariableListAttributes(12)`, `deleteNamedVariableList(13)`, `readJournal(65)`,
 /// `getCapabilityList(71)`, `fileOpen(72)`, `fileRead(73)`, `fileClose(74)`,
-/// `fileDelete(76)`, `fileDirectory(77)`, `informationReport(79)` and `conclude(82)`.
+/// `fileDelete(76)`, `fileDirectory(77)`, `informationReport(79)`, `conclude(83)` and
+/// `cancel(84)`, plus `obtainFile(46)`.
 ///
 /// It is deliberately not the whole table copied from another stack, and it is checked in
 /// **both** directions: a bit claimed here and not backed by code is a peer sending a request
 /// that gets a reject, and a service implemented and not claimed is one no careful client will
 /// ever call.
-const SERVICES_SUPPORTED: (u8, &[u8]) = (4, &[0xEE, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0xED, 0x20]);
+const SERVICES_SUPPORTED: (u8, &[u8]) = (3, &[0xEE, 0x1C, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x41, 0xED, 0x18]);
 
 #[cfg(test)]
 mod tests {
@@ -1578,11 +1684,28 @@ mod tests {
     }
 
     #[test]
+    fn a_release_is_a_conclude_before_it_is_a_finish() {
+        let (mut c, mut s) = connect();
+        let (_, _) = (events(&mut c), events(&mut s));
+        c.release(Instant::ZERO).unwrap();
+        // DT, session GIVE-TOKENS and DATA-TRANSFER, presentation, then `conclude-Request [11]`.
+        let asked = c.poll_transmit().unwrap().to_vec();
+        assert!(asked.ends_with(&[0x8B, 0x00]), "{asked:02x?}");
+        assert!(c.poll_transmit().is_none(), "the FINISH waits for the answer");
+        s.on_bytes(Instant::ZERO, &asked);
+        while let Some(b) = s.poll_transmit().map(<[u8]>::to_vec) {
+            c.on_bytes(Instant::ZERO, &b);
+        }
+        assert_eq!(c.poll_transmit().unwrap()[7], 0x09, "session FINISH");
+        assert_eq!(events(&mut c).as_slice(), [AssociationEvent::Closed(CloseReason::Released)]);
+    }
+
+    #[test]
     fn a_release_the_peer_never_confirms_is_still_a_release() {
         let (mut c, mut s) = connect();
         let (_, _) = (events(&mut c), events(&mut s));
         c.release(Instant::ZERO).unwrap();
-        // Throw the FINISH away instead of delivering it: the peer never answers.
+        // Throw the Conclude away instead of delivering it: the peer never answers.
         while c.poll_transmit().is_some() {}
         c.on_timeout(Instant::ZERO.plus_millis(10_000));
         assert_eq!(events(&mut c).as_slice(), [AssociationEvent::Closed(CloseReason::Released)], "not a handshake timeout");
@@ -1667,13 +1790,13 @@ mod tests {
         let bit = |n: usize| bytes.get(n / 8).is_some_and(|b| b >> (7 - (n % 8)) & 1 == 1);
         // Both directions. A claimed bit with no code behind it is a request that gets a
         // reject; an implemented service that is not claimed is one no careful client calls.
-        for n in [0, 1, 2, 4, 5, 6, 11, 12, 13, 65, 71, 72, 73, 74, 76, 77, 79, 82] {
+        for n in [0, 1, 2, 4, 5, 6, 11, 12, 13, 46, 65, 71, 72, 73, 74, 76, 77, 79, 83, 84] {
             assert!(bit(n), "service {n} is implemented and must be claimed");
         }
-        for n in [3, 7, 46, 66, 75, 80, 81] {
+        for n in [3, 7, 66, 75, 80, 81, 82] {
             assert!(!bit(n), "service {n} is not implemented and must not be claimed");
         }
-        assert_eq!(bytes.len() * 8 - usize::from(unused), 84, "the highest claimed bit is 82");
+        assert_eq!(bytes.len() * 8 - usize::from(unused), 85, "ServiceSupportOptions ends at cancel(84)");
     }
 
     #[test]

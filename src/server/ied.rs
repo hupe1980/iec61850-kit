@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use super::tree::{self, Domain, VarKind, Variable};
 use crate::common::{Edition, EntryTime, Error, Fc, OptFlds, Quality, Result, TrgOps, UtcTime};
 use crate::model::{BType, IedModel, LogicalNode, ReportControl};
-use crate::proto::data::Value;
+use crate::proto::data::{Typed, Value};
 
 /// What a control block is, so that a write to one can be recognised without re-parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,30 +344,25 @@ impl Ied {
         if !accepts(&btype, &value) {
             return Err(DATA_ACCESS_TYPE_INCONSISTENT);
         }
+        let declared = node.trg_ops;
         let changed = self.values.get(reference) != Some(&value);
-        let quality = matches!(btype, BType::Quality);
         self.values.insert(String::from(reference), value);
-        if changed {
-            // A quality that changed is a *quality* change, not a data change: `TrgOps` has
-            // separate bits and a client that asked for one and not the other must get what
-            // it asked for.
-            let trigger = if quality { TrgOps::NONE.with_quality_change(true) } else { TrgOps::NONE.with_data_change(true) };
-            let entry = self.dirty.entry(String::from(reference)).or_insert(TrgOps::NONE);
-            *entry = TrgOps::from_bit_string(&or_bits(*entry, trigger));
-        } else {
-            // Written without changing: `dupd`, which is the trigger a client asks for when
-            // it wants every update rather than every change.
-            let entry = self.dirty.entry(String::from(reference)).or_insert(TrgOps::NONE);
-            *entry = TrgOps::from_bit_string(&or_bits(*entry, TrgOps::NONE.with_data_update(true)));
-        }
+        // The file says which triggers an attribute raises (`dchg`, `qchg`, `dupd`); a
+        // timestamp usually raises none, so refreshing one is not an event. `dupd` is raised by
+        // every write, the other two by a change. The entry is made either way: a publisher
+        // looks at what was written, not at the triggers.
+        let raised = self.dirty.entry(String::from(reference)).or_insert(TrgOps::NONE);
+        *raised = raised
+            .with_data_change(raised.data_change() || changed && declared.data_change())
+            .with_quality_change(raised.quality_change() || changed && declared.quality_change())
+            .with_data_update(raised.data_update() || declared.data_update());
         Ok(())
     }
 
     /// Write a value without marking it dirty — a write the *server itself* makes.
     ///
     /// A report control block's `SqNum`, `EntryID` and `TimeOfEntry`, a log control block's
-    /// `OldEnt`/`NewEnt`, an `SGCB`'s `LActTm` and the `GI`/`PurgeBuf` flags a request
-    /// consumes are all bookkeeping the server writes *while publishing*. They are not
+    /// `OldEnt`/`NewEnt` and an `SGCB`'s `LActTm` are all bookkeeping the server writes *while publishing*. They are not
     /// application data and no data set contains them, so they must not enter the dirty set.
     /// Publishing through the ordinary write and clearing the set with [`Ied::take_dirty`]
     /// afterwards would also discard any application write that had landed in the meantime —
@@ -427,21 +422,73 @@ impl Ied {
     /// ([`Fc::is_client_writable`]). Neither applies to the **application** behind the
     /// server: it writes process data through [`Ied::write_leaf`], which is what a
     /// [`Txn`](crate::server::Txn) does, and is the only path that may touch `ST` and `MX`.
+    ///
+    /// A structure that is or contains a control block is refused: writing it would apply none
+    /// of the per-attribute rules.
     pub fn client_write_allowed(&self, reference: &str) -> core::result::Result<(), i64> {
-        if let Some((block, attribute)) = reference.rsplit_once(tree::SEP)
-            && let Some(b) = self.block(block)
-        {
-            return if writable_block_attribute(b.kind, attribute) { Ok(()) } else { Err(DATA_ACCESS_DENIED) };
+        let node = self.node_at(reference).ok_or(DATA_ACCESS_NON_EXISTENT)?;
+        // A node with no functional constraint is a logical node, which is not a value at all.
+        if !node.fc.is_some_and(Fc::is_client_writable) {
+            return Err(DATA_ACCESS_DENIED);
         }
-        match self.node_at(reference) {
-            Some(node) => match node.fc {
-                Some(fc) if fc.is_client_writable() => Ok(()),
-                // A node with no functional constraint is a logical node, which is not a
-                // value at all.
-                _ => Err(DATA_ACCESS_DENIED),
-            },
-            None => Err(DATA_ACCESS_NON_EXISTENT),
-        }
+        let below = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with(tree::SEP));
+        let allowed = self.blocks.iter().all(|b| {
+            if below(&b.reference, reference) {
+                reference.get(b.reference.len() + 1..).is_some_and(|attribute| writable_block_attribute(b.kind, attribute))
+            } else {
+                b.reference != reference && !below(reference, &b.reference)
+            }
+        });
+        if allowed { Ok(()) } else { Err(DATA_ACCESS_DENIED) }
+    }
+
+    /// Whether `value` may be stored at `reference`: the variable exists and has its shape.
+    pub(super) fn check(&self, reference: &str, value: &Value) -> core::result::Result<(), i64> {
+        self.node_at(reference).ok_or(DATA_ACCESS_NON_EXISTENT)?;
+        if self.fits(reference, value) { Ok(()) } else { Err(DATA_ACCESS_TYPE_INCONSISTENT) }
+    }
+
+    // ---- control-block attributes --------------------------------------------------
+
+    fn attribute(&self, block: &str, attribute: &str) -> Option<&Value> {
+        self.values.get(&alloc::format!("{block}${attribute}"))
+    }
+
+    /// A boolean attribute of a control block; false when the block has none.
+    pub(super) fn flag(&self, block: &str, attribute: &str) -> bool {
+        self.attribute(block, attribute).and_then(Typed::as_bool) == Some(true)
+    }
+
+    /// An unsigned attribute of a control block; zero when the block has none.
+    pub(super) fn number(&self, block: &str, attribute: &str) -> u32 {
+        self.attribute(block, attribute).and_then(unsigned_of).unwrap_or(0)
+    }
+
+    /// A string attribute of a control block, when it has one that is not empty.
+    pub(super) fn text(&self, block: &str, attribute: &str) -> Option<&str> {
+        self.attribute(block, attribute).and_then(Typed::as_str).filter(|s| !s.is_empty())
+    }
+
+    /// The `TrgOps` of a control block.
+    pub(super) fn trg_ops(&self, block: &str) -> TrgOps {
+        self.attribute(block, "TrgOps").and_then(TrgOps::from_value).unwrap_or(TrgOps::NONE)
+    }
+
+    /// The data set a control block refers to, when it names one the model has.
+    pub(super) fn block_data_set(&self, block: &str) -> Option<&ServedDataSet> {
+        self.data_set(self.text(block, "DatSet")?)
+    }
+
+    /// The integrity period of a report or log control block, when it has one **and** asks for
+    /// it: `IntgPd` is how often and `TrgOps.integrity` is whether.
+    pub(super) fn integrity_ms(&self, block: &str) -> Option<u64> {
+        let period = self.number(block, "IntgPd");
+        (self.trg_ops(block).integrity() && period > 0).then(|| u64::from(period))
+    }
+
+    /// Set a control-block attribute the server keeps, when the block has it.
+    pub(super) fn put(&mut self, block: &str, attribute: &str, value: Value) {
+        let _ = self.set_internal(&alloc::format!("{block}${attribute}"), value);
     }
 
     /// The tree node a full MMS reference denotes.
@@ -548,7 +595,9 @@ impl Ied {
                 }
                 for lcb in &ln.log_controls {
                     let base = alloc::format!("{}/{}$LG${}", ld.name, ln.name, lcb.name);
-                    let log = alloc::format!("{}/{}${}", lcb.log_ld_inst.as_deref().unwrap_or(&ld.name), ln.name, lcb.log_name);
+                    // `ldInst` is an instance, and the domain is named after the device.
+                    let log_ld = lcb.log_ld_inst.as_deref().and_then(|inst| self.model.logical_device_by_inst(inst)).unwrap_or(ld);
+                    let log = alloc::format!("{}/{}${}", log_ld.name, ln.name, lcb.log_name);
                     for (attribute, value) in lcb_defaults(lcb, &log, ld, ln) {
                         writes.push((alloc::format!("{base}${attribute}"), value));
                     }
@@ -622,13 +671,13 @@ pub const DATA_ACCESS_VALUE_INVALID: i64 = 11;
 /// question, with nothing on the wire to say the question had changed.
 pub const DATA_ACCESS_UNSUPPORTED: i64 = 9;
 
-fn or_bits(a: TrgOps, b: TrgOps) -> Vec<u8> {
-    let (_, mut left) = a.to_bit_string();
-    let (_, right) = b.to_bit_string();
-    for (l, r) in left.iter_mut().zip(&right) {
-        *l |= *r;
+/// A count as a client may spell it: `INTEGER` or `Unsigned`.
+pub(super) fn unsigned_of(v: &Value) -> Option<u32> {
+    match v {
+        Value::Unsigned(n) => u32::try_from(*n).ok(),
+        Value::Integer(n) => u32::try_from(*n).ok(),
+        _ => None,
     }
-    left
 }
 
 /// The full MMS reference of an item in a domain.
@@ -761,8 +810,34 @@ pub fn default_value(btype: &BType) -> Value {
 ///
 /// Deliberately by *shape*, not by width: a client that writes `Unsigned(3)` where the model
 /// says `INT8U` is right, and one that writes a string there is not. Range checking is the
-/// application's business — the type is the server's.
+/// application's business — the type is the server's. The length of a text or an octet string
+/// is part of its type: without it one client could store a report identifier that no report
+/// has room for.
 pub fn accepts(btype: &BType, value: &Value) -> bool {
+    let len = match value {
+        Value::VisibleString(s) | Value::MmsString(s) => s.chars().count(),
+        Value::OctetString(b) => b.len(),
+        _ => 0,
+    };
+    max_len(btype).is_none_or(|max| len <= max) && has_shape(btype, value)
+}
+
+/// The most characters or octets a leaf of this type holds.
+const fn max_len(btype: &BType) -> Option<usize> {
+    Some(match btype {
+        BType::VisString32 => 32,
+        BType::VisString64 | BType::Octet64 => 64,
+        BType::VisString65 => 65,
+        BType::VisString129 | BType::ObjRef => 129,
+        BType::VisString255 | BType::Unicode255 => 255,
+        BType::EntryID => 8,
+        BType::Octet6 => 6,
+        BType::Octet16 => 16,
+        _ => return None,
+    })
+}
+
+fn has_shape(btype: &BType, value: &Value) -> bool {
     match btype {
         BType::Boolean => matches!(value, Value::Boolean(_)),
         BType::Int8 | BType::Int16 | BType::Int24 | BType::Int32 | BType::Int64 | BType::Enum => {
@@ -985,6 +1060,7 @@ fn svcb_defaults(scb: &crate::model::SmvControl, ld: &str, ln: &str) -> Vec<(Str
         (String::from("ConfRev"), Value::Unsigned(u64::from(scb.conf_rev))),
         (String::from("SmpRate"), Value::Unsigned(u64::from(scb.smp_rate))),
         (String::from("SmpMod"), Value::Integer(smp_mod)),
+        (String::from("OptFlds"), sv_opt_flds(scb, smp_mod)),
     ];
     if scb.multicast {
         out.push((String::from("noASDU"), Value::Unsigned(u64::from(scb.nof_asdu))));
@@ -996,6 +1072,14 @@ fn svcb_defaults(scb: &crate::model::SmvControl, ld: &str, ln: &str) -> Vec<(Str
         out.push((String::from("DstAddress$APPID"), Value::Unsigned(u64::from(a.appid))));
     }
     out
+}
+
+/// The optional fields the served stream carries, whatever else the file asks for: IEC 61850-7-2
+/// numbers them refresh time, sample synchronised, sample rate, data set and security 🌐
+/// (libiec61850 `iec61850_client.h`).
+fn sv_opt_flds(scb: &crate::model::SmvControl, smp_mod: i64) -> Value {
+    let rate = scb.opts.sample_rate || smp_mod != 0;
+    Value::BitString { unused: 3, bytes: alloc::vec![(u8::from(rate) << 5) | (u8::from(scb.opts.data_set) << 4)] }
 }
 
 fn lcb_defaults(lcb: &crate::model::LogControl, log: &str, ld: &crate::model::LogicalDevice, ln: &LogicalNode) -> Vec<(&'static str, Value)> {
@@ -1041,7 +1125,7 @@ fn control_blocks(ld_name: &str, ln: &LogicalNode, edition: Edition, found: &mut
             kind,
             data_set,
         });
-        out.push((fc, Variable { name, kind: VarKind::Structure, fc: Some(fc), children }));
+        out.push((fc, Variable::structure(name, Some(fc), children)));
     };
 
     for rcb in &ln.report_controls {
