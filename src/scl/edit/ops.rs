@@ -249,10 +249,27 @@ fn find_control<'a>(ln: Element<'a>, kind: ControlKind, name: &str) -> Result<El
     ln.children_named(kind.element()).find(|c| c.attribute("name") == Some(name)).ok_or(Error::NotFound("control block"))
 }
 
+/// `e` refers to `ied`: by name, or as `@` — the schema's "this IED" — from inside it.
+fn names_ied(e: Element<'_>, ied: &str) -> bool {
+    match e.attribute("iedName") {
+        Some("@") => {
+            let mut up = e.parent();
+            while let Some(p) = up {
+                if p.name() == "IED" {
+                    return p.attribute("name") == Some(ied);
+                }
+                up = p.parent();
+            }
+            false
+        }
+        name => name == Some(ied),
+    }
+}
+
 /// An `ExtRef` whose control-block source is `ied`/`ld`/`ln`/`cb`.
 fn names_control(e: Element<'_>, ied: &str, ld: &str, ln: &LnRef, cb: &str) -> bool {
     e.name() == "ExtRef"
-        && e.attribute("iedName") == Some(ied)
+        && names_ied(e, ied)
         && e.attribute("srcCBName") == Some(cb)
         && e.attribute("srcLDInst").or_else(|| e.attribute("ldInst")) == Some(ld)
         && e.attribute("srcLNClass").unwrap_or("LLN0") == ln.ln_class
@@ -301,8 +318,16 @@ fn duration(name: &str, ms: u32) -> NewElement {
     NewElement::new(name).attr("unit", "s").attr("multiplier", "m").text(ms.to_string())
 }
 
-fn mac_ps(mac: String, appid: u16, vlan_id: u16, vlan_priority: u8) -> Vec<(&'static str, String)> {
-    alloc::vec![("MAC-Address", mac), ("APPID", format!("{appid:04X}")), ("VLAN-ID", format!("{vlan_id:03X}")), ("VLAN-PRIORITY", vlan_priority.to_string()),]
+fn mac_ps(mac: String, appid: u16, vlan_id: u16, vlan_priority: u8) -> Result<Vec<(&'static str, String)>> {
+    if vlan_id > 0xFFF || vlan_priority > 7 {
+        return Err(Error::Scl(format!("VLAN {vlan_id:#x} priority {vlan_priority}: an ID has 12 bits and a priority is 0 to 7")));
+    }
+    Ok(alloc::vec![
+        ("MAC-Address", mac),
+        ("APPID", format!("{appid:04X}")),
+        ("VLAN-ID", format!("{vlan_id:03X}")),
+        ("VLAN-PRIORITY", vlan_priority.to_string()),
+    ])
 }
 
 impl Document {
@@ -459,7 +484,7 @@ impl Document {
                     }
                 }
             }
-            for el in root.descendants().filter(|e| e.attribute("iedName") == Some(ied)) {
+            for el in root.descendants().filter(|e| names_ied(*e, ied)) {
                 match el.name() {
                     "ExtRef" if names_ln(el, "ldInst") => unbind(tx, el, &EXT_REF_SOURCE),
                     "LNode" if names_ln(el, "ldInst") => deallocate(tx, el),
@@ -669,7 +694,7 @@ impl Document {
     /// the access point that holds the logical device if there is none.
     pub fn set_gse_address(&mut self, ied: &str, ld: &str, cb: &str, address: &GseAddress) -> Result<usize> {
         self.edit(&format!("set GSE address of {cb}"), |tx| {
-            let ps = mac_ps(address.mac.to_string(), address.appid, address.vlan_id, address.vlan_priority);
+            let ps = mac_ps(address.mac.to_string(), address.appid, address.vlan_id, address.vlan_priority)?;
             let times = [("MinTime", address.min_time_ms), ("MaxTime", address.max_time_ms)];
             match control_entry(tx, ied, ld, cb, ControlKind::Gse)? {
                 Entry::Existing(g) => {
@@ -677,7 +702,13 @@ impl Document {
                     for (name, ms) in times {
                         if let Some(ms) = ms {
                             match g.child(name) {
-                                Some(t) => tx.set_text(t, &ms.to_string()),
+                                // The number means nothing without its unit, and the file may
+                                // have been counting in another one.
+                                Some(t) => {
+                                    tx.set_text(t, &ms.to_string());
+                                    tx.set_attribute(t, "unit", "s");
+                                    tx.set_attribute(t, "multiplier", "m");
+                                }
                                 None => tx.insert(g, &duration(name, ms)),
                             }
                         }
@@ -700,7 +731,7 @@ impl Document {
     /// Set a sampled-value control block's address, creating its `SMV` entry if there is none.
     pub fn set_smv_address(&mut self, ied: &str, ld: &str, cb: &str, address: &SmvAddress) -> Result<usize> {
         self.edit(&format!("set SMV address of {cb}"), |tx| {
-            let ps = mac_ps(address.mac.to_string(), address.appid, address.vlan_id, address.vlan_priority);
+            let ps = mac_ps(address.mac.to_string(), address.appid, address.vlan_id, address.vlan_priority)?;
             match control_entry(tx, ied, ld, cb, ControlKind::Smv)? {
                 Entry::Existing(s) => set_address(tx, s, &ps),
                 Entry::New(cap) => tx.insert(cap, &NewElement::new("SMV").attr("ldInst", ld).attr("cbName", cb).child(p_address(&ps))),

@@ -42,10 +42,10 @@ const SUBSCRIBER: &str = r#"<?xml version="1.0"?>
       <DO name="GoCBRef" type="ORG_T"/>
     </LNodeType>
     <DOType id="SPS_T" cdc="SPS">
-      <DA name="stVal" fc="ST" bType="BOOLEAN"/><DA name="q" fc="ST" bType="Quality"/><DA name="t" fc="ST" bType="Timestamp"/>
+      <DA name="stVal" fc="ST" bType="BOOLEAN" dchg="true"/><DA name="q" fc="ST" bType="Quality" qchg="true"/><DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="INS_T" cdc="INS">
-      <DA name="stVal" fc="ST" bType="INT32"/><DA name="q" fc="ST" bType="Quality"/><DA name="t" fc="ST" bType="Timestamp"/>
+      <DA name="stVal" fc="ST" bType="INT32" dchg="true"/><DA name="q" fc="ST" bType="Quality" qchg="true"/><DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="ORG_T" cdc="ORG"><DA name="setSrcRef" fc="SP" bType="ObjRef"/></DOType>
   </DataTypeTemplates>

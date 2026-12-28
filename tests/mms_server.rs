@@ -58,7 +58,7 @@ fn a_client_browses_the_namespace_the_scl_file_describes() {
     assert_eq!(names, sorted);
 
     assert_eq!(c.data_set_directory("IED1LD0").unwrap(), ["LLN0$dsTrip"]);
-    assert_eq!(c.data_set_members("IED1LD0", "LLN0$dsTrip").unwrap(), ["IED1LD0/PTRC1$ST$Tr$general", "IED1LD0/PTRC1$ST$Tr$q"]);
+    assert_eq!(c.data_set_members("IED1LD0/LLN0$dsTrip").unwrap(), ["IED1LD0/PTRC1$ST$Tr$general", "IED1LD0/PTRC1$ST$Tr$q"]);
     c.release().unwrap();
 }
 
@@ -106,14 +106,14 @@ fn a_data_set_is_read_created_and_deleted() {
     let mut c = Client::connect(&addr).expect("associate");
 
     // Reading the data set reads its members, in order.
-    let values = c.read_data_set("IED1LD0", "LLN0$dsTrip").unwrap();
+    let values = c.read_data_set("IED1LD0/LLN0$dsTrip").unwrap();
     assert_eq!(values.len(), 2);
     assert_eq!(values[0].as_bool(), Some(false));
     assert!(values[1].as_quality().is_some());
 
     c.create_data_set("IED1LD0/LLN0$dsTemp", &[("IED1LD0/MMXU1.TotW.mag.f", Fc::MX)]).expect("create");
     assert!(c.data_set_directory("IED1LD0").unwrap().contains(&String::from("LLN0$dsTemp")));
-    assert_eq!(c.read_data_set("IED1LD0", "LLN0$dsTemp").unwrap().len(), 1);
+    assert_eq!(c.read_data_set("IED1LD0/LLN0$dsTemp").unwrap().len(), 1);
     c.delete_data_set("IED1LD0/LLN0$dsTemp").expect("delete");
     assert!(!c.data_set_directory("IED1LD0").unwrap().contains(&String::from("LLN0$dsTemp")));
 
@@ -337,7 +337,7 @@ fn a_buffered_block_keeps_what_happened_while_nobody_was_listening() {
     <LN0 lnClass="LLN0" inst="" lnType="LLN0_T">
       <DataSet name="dsTrip"><FCDA ldInst="LD0" lnClass="PTRC" lnInst="1" doName="Tr" daName="general" fc="ST"/></DataSet>
       <ReportControl name="brcb" datSet="dsTrip" confRev="1" buffered="true" indexed="false" bufTime="0">
-        <TrgOps dchg="true"/>
+        <TrgOps dchg="true" qchg="true"/>
         <OptFields seqNum="true" reasonCode="true" entryID="true" bufOvfl="true"/>
       </ReportControl>
     </LN0>
@@ -346,7 +346,7 @@ fn a_buffered_block_keeps_what_happened_while_nobody_was_listening() {
   <DataTypeTemplates>
     <LNodeType id="LLN0_T" lnClass="LLN0"/>
     <LNodeType id="PTRC_T" lnClass="PTRC"><DO name="Tr" type="ACT_T"/></LNodeType>
-    <DOType id="ACT_T" cdc="ACT"><DA name="general" fc="ST" bType="BOOLEAN"/></DOType>
+    <DOType id="ACT_T" cdc="ACT"><DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/></DOType>
   </DataTypeTemplates>
 </SCL>"#;
 
@@ -558,14 +558,14 @@ fn a_selection_belongs_to_the_client_that_made_it() {
 fn an_application_hook_refuses_with_the_cause_it_chooses() {
     use iec61850_kit::client::{AddCause, ControlModel};
     use iec61850_kit::proto::data::Dbpos;
-    use iec61850_kit::server::{AcsiConfig, ServerConfig, Stage};
+    use iec61850_kit::server::{AcsiConfig, Execution, ServerConfig, Stage};
 
     // The hook is where a device says "the interlocking says no". Without one every command
     // is accepted, which is what a simulator wants and a relay does not.
     let ied = Ied::from_scl(RELAY, Some("IED1")).expect("load");
     let cfg = ServerConfig { acsi: AcsiConfig::default(), ..ServerConfig::default() };
     let mut server = Server::bind_with("127.0.0.1:0", ied, &cfg).expect("bind");
-    server.on_control(Box::new(|event| if event.stage == Stage::Operate { Err(AddCause::BlockedByInterlocking) } else { Ok(()) }));
+    server.on_control(Box::new(|event| if event.stage == Stage::Operate { Err(AddCause::BlockedByInterlocking) } else { Ok(Execution::Done) }));
     let addr = server.local_addr().unwrap().to_string();
     let handle = server.handle();
     std::thread::spawn(move || server.accept_one());
@@ -584,12 +584,12 @@ fn a_refusal_carries_its_add_cause_unmapped_at_every_edition() {
     use iec61850_kit::common::Edition;
     use iec61850_kit::model::IedModel;
     use iec61850_kit::proto::data::Dbpos;
-    use iec61850_kit::server::Stage;
+    use iec61850_kit::server::{Execution, Stage};
 
     fn refused(edition: Edition, hook_cause: AddCause) -> AddCause {
         let ied = Ied::with_edition(IedModel::from_scl(RELAY, Some("IED1")).expect("model"), edition).expect("ied");
         let mut server = Server::bind("127.0.0.1:0", ied).expect("bind");
-        server.on_control(Box::new(move |event| if event.stage == Stage::Operate { Err(hook_cause) } else { Ok(()) }));
+        server.on_control(Box::new(move |event| if event.stage == Stage::Operate { Err(hook_cause) } else { Ok(Execution::Done) }));
         let addr = server.local_addr().unwrap().to_string();
         std::thread::spawn(move || server.accept_one());
         let mut c = Client::connect(&addr).expect("associate");
@@ -920,6 +920,17 @@ mod arrays {
         c.release().unwrap();
     }
 
+    /// Selecting an element does not reach past the write policy: `MX` is the process's.
+    #[test]
+    fn an_index_does_not_make_a_measured_value_writable() {
+        let (addr, _h) = spawn();
+        let mut c = Client::connect(&addr).expect("associate");
+        let element = "IED1LD0/MHAI1$MX$HA$phsAHar(2)$cVal$mag$f";
+        assert!(matches!(c.write(element, Fc::MX, &Value::Float32(9.0)), Err(iec61850_kit::Error::DataAccess(3))));
+        assert_eq!(c.read(element, Fc::MX).expect("read").as_f64(), Some(0.0));
+        c.release().unwrap();
+    }
+
     /// An index that names nothing is refused. A server that clamped it to the last element,
     /// or ignored it, would answer with a value the client never asked for.
     #[test]
@@ -944,7 +955,7 @@ mod arrays {
         let mut c = Client::connect(&addr).expect("associate");
         handle.txn().set("IED1LD0/MHAI1$MX$HA$phsAHar(2)$cVal$mag$f", Value::Float32(7.25)).commit();
 
-        let members = c.data_set_members("IED1LD0", "LLN0$dsHar").expect("GetNamedVariableListAttributes");
+        let members = c.data_set_members("IED1LD0/LLN0$dsHar").expect("GetNamedVariableListAttributes");
         assert_eq!(
             members,
             [
@@ -1077,8 +1088,10 @@ mod service_tracking {
     fn a_report_control_block_carries_the_tracking_object_to_a_client() {
         let (addr, _h) = spawn(1);
         let mut c = Client::connect(&addr).expect("associate");
-        c.enable_rcb("IED1LD0/LLN0$RP$urcb", Fc::RP, &RcbSettings::new().with_useful_fields().with_trg_ops(TrgOps::EVENTS)).expect("enable");
+        c.enable_rcb("IED1LD0/LLN0$RP$urcb", Fc::RP, &RcbSettings::new().with_useful_fields().with_trg_ops(TrgOps::EVENTS.with_data_update(true)))
+            .expect("enable");
 
+        // A tracking object raises `dupd` with its `t`, once per service.
         // Operating the breaker changes `CtlTrk`, which is the second member of the data set.
         c.control("IED1LD0/CSWI1.Pos").execute(&Value::dbpos(Dbpos::On)).expect("operate");
         // Enabling the block was itself a tracked service, so the first report is about
@@ -1251,7 +1264,7 @@ mod publisher_control_blocks {
   <DataTypeTemplates>
     <LNodeType id="LLN0_T" lnClass="LLN0"/>
     <LNodeType id="PTRC_T" lnClass="PTRC"><DO name="Tr" type="ACT_T"/></LNodeType>
-    <DOType id="ACT_T" cdc="ACT"><DA name="general" fc="ST" bType="BOOLEAN"/></DOType>
+    <DOType id="ACT_T" cdc="ACT"><DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/></DOType>
   </DataTypeTemplates>
 </SCL>"#;
 
@@ -1468,13 +1481,13 @@ mod functionally_constrained_data {
         let (addr, handle) = spawn(1);
         let mut c = Client::connect(&addr).expect("associate");
 
-        let members = c.data_set_members("IED1LD0", "LLN0$dsPos").unwrap();
+        let members = c.data_set_members("IED1LD0/LLN0$dsPos").unwrap();
         assert_eq!(members, ["IED1LD0/CSWI1$ST$Pos", "IED1LD0/PTRC1$ST$Tr"], "the members are data objects, not their attributes");
 
         // A `Read` of the list answers one `AccessResult` per member, and each is the whole
         // structure. Three values per member arriving as three results would leave a client
         // that indexed them against the directory above reading `Tr` where `Pos.q` is.
-        let values = c.read_data_set("IED1LD0", "LLN0$dsPos").unwrap();
+        let values = c.read_data_set("IED1LD0/LLN0$dsPos").unwrap();
         assert_eq!(values.len(), members.len(), "one result per member");
         assert_eq!(values[0].members().map(<[Value]>::len), Some(3), "Pos is stVal, q and t");
 
@@ -1582,7 +1595,6 @@ mod report_engine {
         let mut ied = Ied::from_scl(super::RELAY, Some("IED1")).expect("load the model");
         let mut engine = Engine::new(&ied);
         engine.on_write(7, &mut ied, BLOCK, "RptEna", &Value::Boolean(true), Instant::ZERO).expect("enable");
-        ied.write_leaf(&format!("{BLOCK}$RptEna"), Value::Boolean(true)).expect("write RptEna");
         ied.take_dirty();
         (ied, engine)
     }
@@ -1603,7 +1615,6 @@ mod report_engine {
             ied.write_leaf(&format!("{BLOCK}$IntgPd"), Value::Unsigned(100)).expect("write IntgPd");
             let mut engine = Engine::new(&ied);
             engine.on_write(7, &mut ied, BLOCK, "RptEna", &Value::Boolean(true), Instant::ZERO).expect("enable");
-            ied.write_leaf(&format!("{BLOCK}$RptEna"), Value::Boolean(true)).expect("write RptEna");
             ied.take_dirty();
 
             let wall = EntryTime::from_unix_millis(WALL_MS);
@@ -1670,7 +1681,7 @@ mod report_engine {
     fn publishing_a_report_does_not_swallow_a_write_that_has_not_been_committed() {
         let (mut ied, mut engine) = enabled();
         // A client asks for a general interrogation…
-        ied.write_leaf(&format!("{BLOCK}$GI"), Value::Boolean(true)).expect("write GI");
+        engine.on_write(7, &mut ied, BLOCK, "GI", &Value::Boolean(true), Instant::ZERO).expect("write GI");
         ied.take_dirty();
         // …and the application writes a value before that interrogation is served.
         ied.write_leaf(MEMBER, Value::Boolean(true)).expect("write");
@@ -2735,7 +2746,7 @@ fn tls_stream_serves_the_ied_over_a_verified_connection() {
         socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut tls = StreamOwned::new(ServerConnection::new(Arc::new(server_tls)).unwrap(), socket);
         tls.conn.complete_io(&mut tls.sock).unwrap();
-        server.serve_stream(&mut tls, peer.ip(), |s, t| s.sock.set_read_timeout(Some(t))).unwrap();
+        server.serve_stream(&mut tls, peer.ip(), |s, t| s.sock.set_read_timeout(Some(t.read))).unwrap();
         tls.conn.send_close_notify();
         std::io::Write::flush(&mut tls).unwrap();
     });
@@ -2810,7 +2821,7 @@ fn stream_server_expires_an_idle_handshake_and_recovers_capacity() {
     cfg.association.connect_timeout_ms = 40;
     let server = Server::new(Ied::from_scl(RELAY, None).unwrap(), &cfg);
     let start = std::time::Instant::now();
-    let err = server.serve_stream(socket, addr.ip(), |stream, interval| stream.set_read_timeout(Some(interval))).unwrap_err();
+    let err = server.serve_stream(socket, addr.ip(), |stream, t| stream.set_read_timeout(Some(t.read))).unwrap_err();
     drop(finished);
     backstop.join().unwrap();
     assert!(matches!(err, iec61850_kit::Error::Io(ref reason) if reason.contains("timed out")));
@@ -2844,7 +2855,7 @@ fn an_operated_analogue_setpoint_is_published_without_a_hook() {
             "</DataTypeTemplates>",
             r#"<LNodeType id="GAPC_T" lnClass="GAPC"><DO name="SPCSO" type="APC_T"/></LNodeType>
             <DOType id="APC_T" cdc="APC">
-              <DA name="mxVal" fc="MX" bType="Struct" type="AnalogueValue_T"/><DA name="t" fc="MX" bType="Timestamp"/>
+              <DA name="mxVal" fc="MX" bType="Struct" type="AnalogueValue_T" dchg="true"/><DA name="t" fc="MX" bType="Timestamp"/>
               <DA name="ctlModel" fc="CF" bType="Enum" type="CtlModel_E"/><DA name="Oper" fc="CO" bType="Struct" type="ApcOper_T"/>
             </DOType>
             <DAType id="ApcOper_T">

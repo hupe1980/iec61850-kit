@@ -225,7 +225,7 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
         // The first failure is the answer: a server that refuses one attribute of a control
         // block has refused the configuration, and reporting the rest as successful would
         // leave a caller believing a block is set up when it is half set up.
-        self.write_many(&writes)?.into_iter().collect::<Result<Vec<()>>>().map(|_| ())
+        self.write_named(&writes)
     }
 
     /// Configure a report control block and turn it on.
@@ -242,7 +242,16 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
         // swallowed: a server that will not let go of a block is exactly what a caller needs
         // to be told about.
         if !settings_writes(&base, buffered, settings).is_empty() && self.read_rcb(&base, fc)?.rpt_ena {
-            self.write_one(&alloc::format!("{base}$RptEna"), Value::Boolean(false))?;
+            let disable = |c: &mut Self| c.write_one(&alloc::format!("{base}$RptEna"), Value::Boolean(false));
+            if let Err(refused) = disable(self) {
+                // IEC61850bean frees a block whose client has gone but leaves `RptEna` true, and
+                // then lets only the owner clear it. Owning it first tells the two cases apart: a
+                // block another client really holds refuses the reservation too.
+                if buffered || self.write_one(&alloc::format!("{base}$Resv"), Value::Boolean(true)).is_err() {
+                    return Err(refused);
+                }
+                disable(self)?;
+            }
         }
         self.write_rcb(&base, fc, settings)?;
         self.write_one(&alloc::format!("{base}$RptEna"), Value::Boolean(true))?;
@@ -268,10 +277,7 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
     }
 
     fn write_one(&mut self, reference: &str, value: Value) -> Result<()> {
-        match self.write_many(&[(String::from(reference), value)])?.into_iter().next() {
-            Some(r) => r,
-            None => Err(Error::InvalidValue("empty Write response")),
-        }
+        self.write_named(&[(String::from(reference), value)])
     }
 }
 

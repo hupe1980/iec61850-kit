@@ -123,13 +123,8 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
     pub fn edit_setting_group(&mut self, reference: &str, group: u32, settings: &[(&str, Value)]) -> Result<()> {
         let base = sgcb_base(reference)?;
         self.write_sgcb(&base, "EditSG", Value::Unsigned(u64::from(group)))?;
-        let mut writes = Vec::with_capacity(settings.len());
-        for (name, value) in settings {
-            let parsed = ObjectReference::parse(name)?;
-            let (domain, item) = parsed.to_mms(Fc::SE);
-            writes.push((alloc::format!("{domain}/{item}"), value.clone()));
-        }
-        let outcome = if writes.is_empty() { Ok(()) } else { self.write_many(&writes).and_then(|r| r.into_iter().collect::<Result<Vec<()>>>().map(|_| ())) };
+        let writes: Vec<(&str, Fc, &Value)> = settings.iter().map(|(name, value)| (*name, Fc::SE, value)).collect();
+        let outcome = if writes.is_empty() { Ok(()) } else { self.write_many(&writes).and_then(|r| r.into_iter().collect()) };
         match outcome {
             Ok(()) => {
                 let confirmed = self.write_sgcb(&base, "CnfEdit", Value::Boolean(true));
@@ -148,10 +143,7 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
     }
 
     fn write_sgcb(&mut self, base: &str, attribute: &str, value: Value) -> Result<()> {
-        match self.write_many(&[(alloc::format!("{base}${attribute}"), value)])?.into_iter().next() {
-            Some(r) => r,
-            None => Err(Error::InvalidValue("empty Write response")),
-        }
+        self.write_named(&[(alloc::format!("{base}${attribute}"), value)])
     }
 }
 

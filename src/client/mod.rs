@@ -23,7 +23,7 @@
 //! same state machine; blocking needs no runtime and no dependency at all.
 //!
 //! One association per client. Reports and command terminations that arrive while a request is
-//! outstanding are kept, not dropped. [`Client::is_alive`] is a `Status` round trip and
+//! outstanding are kept, up to [`ClientConfig::unsolicited_capacity`]. [`Client::is_alive`] is a `Status` round trip and
 //! [`Client::reconnect`] opens a new association on a [`Backoff`] the caller states, restoring
 //! nothing the old one held.
 
@@ -228,11 +228,14 @@ pub struct ClientConfig {
     pub association: AssociationConfig,
     /// How long to wait for the TCP connection itself.
     pub connect_timeout: Duration,
+    /// Unsolicited PDUs (reports, command terminations) kept until the application takes
+    /// them. Beyond this the oldest is dropped and counted in [`Client::unsolicited_dropped`].
+    pub unsolicited_capacity: usize,
 }
 
 impl Default for ClientConfig {
     fn default() -> ClientConfig {
-        ClientConfig { association: AssociationConfig::default(), connect_timeout: Duration::from_secs(10) }
+        ClientConfig { association: AssociationConfig::default(), connect_timeout: Duration::from_secs(10), unsolicited_capacity: 4096 }
     }
 }
 
@@ -268,6 +271,8 @@ pub struct Client<S = TcpStream> {
     limits: Limits,
     /// What the server sent while something else was being waited for.
     unsolicited: VecDeque<Unsolicited>,
+    unsolicited_capacity: usize,
+    unsolicited_dropped: u64,
     /// Joins the segments of a segmented report before it reaches the queue, so a caller
     /// never sees half of one.
     assembler: ReportAssembler,
@@ -337,16 +342,27 @@ impl Client {
     /// it with the `EntryID` of the last report seen and the server replays what was missed
     /// ([`Client::enable_rcb`] with [`RcbSettings::resume_after`]).
     ///
+    /// The old association is aborted first: a server with few association slots could not
+    /// admit the new one while the old one still holds its slot. If every attempt fails, this
+    /// client stays closed and `reconnect` can be called again.
+    ///
     /// Fails for a client built from a socket somebody else opened: there is nothing to dial.
     pub fn reconnect(&mut self, backoff: &Backoff) -> Result<()> {
         let (addr, cfg) = self.origin.clone().ok_or(Error::InvalidValue("this client was built from a socket, so it has nowhere to reconnect to"))?;
+        self.assoc.abort();
+        let _ = self.flush();
+        self.stream = None;
         *self = Self::connect_retrying(&addr, &cfg, backoff)?;
         Ok(())
     }
 
     /// Associate over an already connected TCP socket at the first TPKT byte.
+    ///
+    /// Writes are bounded by the request timeout, so a peer that stops reading cannot block a
+    /// call for longer than one that stops answering.
     pub fn from_stream(stream: TcpStream, cfg: &ClientConfig) -> Result<Client> {
         stream.set_nodelay(true).map_err(|e| Error::Io(e.to_string()))?;
+        stream.set_write_timeout(Some(request_timeout(&cfg.association))).map_err(|e| Error::Io(e.to_string()))?;
         Self::with_transport(stream, cfg, |tcp, timeout| tcp.set_read_timeout(Some(timeout)))
     }
 
@@ -383,6 +399,8 @@ impl<S: Read + Write> Client<S> {
             assoc: Association::client(cfg.association.clone()),
             limits,
             unsolicited: VecDeque::new(),
+            unsolicited_capacity: cfg.unsolicited_capacity.max(1),
+            unsolicited_dropped: 0,
             assembler: ReportAssembler::new(8),
             ctl_num: 0,
             epoch: StdInstant::now(),
@@ -396,7 +414,9 @@ impl<S: Read + Write> Client<S> {
         let now = c.now();
         c.assoc.start(now)?;
         c.flush()?;
-        c.pump_while(|a| !a.is_established(), Duration::from_millis(cfg.association.connect_timeout_ms))?;
+        // `0` disables the handshake deadline, here as in the association.
+        let handshake = if cfg.association.connect_timeout_ms == 0 { Duration::MAX } else { Duration::from_millis(cfg.association.connect_timeout_ms) };
+        c.pump_while(|a| !a.is_established(), handshake)?;
         Ok(c)
     }
 
@@ -517,8 +537,9 @@ impl<S: Read + Write> Client<S> {
     }
 
     /// The members of a data set, as MMS-form references.
-    pub fn data_set_members(&mut self, ld: &str, name: &str) -> Result<Vec<String>> {
-        let pdu = self.call(&ConfirmedRequest::GetNamedVariableListAttributes(ObjectName::DomainSpecific { domain: ld, item: name }))?;
+    pub fn data_set_members(&mut self, name: &str) -> Result<Vec<String>> {
+        let (ld, item) = split_data_set(name)?;
+        let pdu = self.call(&ConfirmedRequest::GetNamedVariableListAttributes(ObjectName::DomainSpecific { domain: &ld, item: &item }))?;
         match Mms::parse(&pdu, &self.limits)? {
             Mms::ConfirmedResponse { service: ConfirmedResponse::GetNamedVariableListAttributes { variables, .. }, .. } => Ok(variables
                 .iter()
@@ -568,25 +589,52 @@ impl<S: Read + Write> Client<S> {
     }
 
     /// Read a whole data set in one request — the values, in the data set's own order.
-    pub fn read_data_set(&mut self, ld: &str, name: &str) -> Result<Vec<Value>> {
-        self.read_access(&VariableAccess::VariableListName(ObjectName::DomainSpecific { domain: ld, item: name }))
+    pub fn read_data_set(&mut self, name: &str) -> Result<Vec<Value>> {
+        let (ld, item) = split_data_set(name)?;
+        self.read_access(&VariableAccess::VariableListName(ObjectName::DomainSpecific { domain: &ld, item: &item }))
     }
 
     /// Write one data attribute.
     pub fn write(&mut self, reference: &str, fc: Fc, value: &Value) -> Result<()> {
-        let addressed = Addressed::of(reference, fc)?;
-        let encoded = Value::encode_all(std::slice::from_ref(value))?;
-        let element = crate::ber::Cursor::new(&encoded).next_required()?;
-        let access = VariableAccess::ListOfVariable(vec![addressed.spec()]);
-        let pdu = self.call(&ConfirmedRequest::Write { access, values: vec![element] })?;
-        match Mms::parse(&pdu, &self.limits)? {
-            Mms::ConfirmedResponse { service: ConfirmedResponse::Write(results), .. } => match results.first() {
-                Some(crate::proto::mms::WriteResult::Success) => Ok(()),
-                Some(crate::proto::mms::WriteResult::Failure(code)) => Err(Error::DataAccess(*code)),
-                None => Err(Error::InvalidValue("empty Write response")),
-            },
-            _ => Err(Error::InvalidValue("not a Write response")),
+        self.write_many(&[(reference, fc, value)])?.into_iter().collect()
+    }
+
+    /// Write several attributes in one request, with one result for each, in order.
+    ///
+    /// ```no_run
+    /// # use iec61850_kit::{Fc, client::Client, proto::data::Value};
+    /// # fn main() -> iec61850_kit::Result<()> {
+    /// # let mut client = Client::connect("127.0.0.1")?;
+    /// let results = client.write_many(&[
+    ///     ("IED1LD0/PTOC1.StrVal.setMag.f", Fc::SP, &Value::Float32(1.2)),
+    ///     ("IED1LD0/PTOC1.OpDlTmms.setVal", Fc::SP, &Value::Integer(200)),
+    /// ])?;
+    /// for refused in results.iter().filter(|r| r.is_err()) {
+    ///     eprintln!("{refused:?}");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn write_many(&mut self, writes: &[(&str, Fc, &Value)]) -> Result<Vec<Result<()>>> {
+        let items = writes.iter().map(|(reference, fc, _)| Addressed::of(reference, *fc)).collect::<Result<Vec<_>>>()?;
+        let encoded = writes.iter().map(|(_, _, value)| Value::encode_all(core::slice::from_ref(*value))).collect::<Result<Vec<_>>>()?;
+        let values = encoded.iter().map(|bytes| crate::ber::Cursor::new(bytes).next_required()).collect::<Result<Vec<_>>>()?;
+        let access = VariableAccess::ListOfVariable(items.iter().map(Addressed::spec).collect());
+        let pdu = self.call(&ConfirmedRequest::Write { access, values })?;
+        let Mms::ConfirmedResponse { service: ConfirmedResponse::Write(results), .. } = Mms::parse(&pdu, &self.limits)? else {
+            return Err(Error::InvalidValue("not a Write response"));
+        };
+        // A missing result is not a success: a caller that counts refusals would otherwise go
+        // on to confirm settings nobody accepted.
+        if results.len() != writes.len() {
+            return Err(Error::InvalidValue("server returned the wrong number of Write results"));
         }
+        Ok(results
+            .iter()
+            .map(|r| match r {
+                crate::proto::mms::WriteResult::Success => Ok(()),
+                crate::proto::mms::WriteResult::Failure(code) => Err(Error::DataAccess(*code)),
+            })
+            .collect())
     }
 
     /// `GetVariableAccessAttributes`: what *type* a variable is.
@@ -599,7 +647,11 @@ impl<S: Read + Write> Client<S> {
         let (domain, item) = parsed.to_mms(fc);
         let pdu = self.call(&ConfirmedRequest::GetVariableAccessAttributes(ObjectName::DomainSpecific { domain, item: &item }))?;
         match Mms::parse(&pdu, &self.limits)? {
-            Mms::ConfirmedResponse { service: ConfirmedResponse::GetVariableAccessAttributes { type_spec, .. }, .. } => Ok(type_spec),
+            // The service names whole variables only, so an array element's type is looked up
+            // inside the array's.
+            Mms::ConfirmedResponse { service: ConfirmedResponse::GetVariableAccessAttributes { type_spec, .. }, .. } => {
+                type_spec.select(&parsed.selection()).cloned().ok_or(Error::NotFound("array element or component in this variable's type"))
+            }
             _ => Err(Error::InvalidValue("not a GetVariableAccessAttributes response")),
         }
     }
@@ -612,13 +664,8 @@ impl<S: Read + Write> Client<S> {
     /// one at all — which comes back as a service error rather than a silent no-op.
     pub fn create_data_set(&mut self, name: &str, members: &[(&str, Fc)]) -> Result<()> {
         let (ld, item) = split_data_set(name)?;
-        let mut items = Vec::with_capacity(members.len());
-        for (reference, fc) in members {
-            let parsed = ObjectReference::parse(reference)?;
-            let (domain, member) = parsed.to_mms(*fc);
-            items.push((String::from(domain), member));
-        }
-        let variables = items.iter().map(|(d, i)| VariableSpecification::Name(ObjectName::DomainSpecific { domain: d, item: i })).collect::<Vec<_>>();
+        let items = Addressed::all(members)?;
+        let variables = items.iter().map(Addressed::spec).collect::<Vec<_>>();
         let pdu = self.call(&ConfirmedRequest::DefineNamedVariableList { name: ObjectName::DomainSpecific { domain: &ld, item: &item }, variables })?;
         match Mms::parse(&pdu, &self.limits)? {
             Mms::ConfirmedResponse { service: ConfirmedResponse::DefineNamedVariableList, .. } => Ok(()),
@@ -652,7 +699,8 @@ impl<S: Read + Write> Client<S> {
     /// The next unsolicited PDU, waiting up to `timeout` for one to arrive.
     ///
     /// Anything that arrived while another request was in flight is handed back first, in
-    /// order, without touching the socket.
+    /// order, without touching the socket. `Ok(None)` means nothing arrived in time; once the
+    /// association is over and the queue is empty, this is an error.
     pub fn next_unsolicited(&mut self, timeout: Duration) -> Result<Option<Unsolicited>> {
         self.take_unsolicited(timeout, |_| true)
     }
@@ -671,24 +719,29 @@ impl<S: Read + Write> Client<S> {
 
     /// The next **command termination**, waiting up to `timeout`. Reports stay queued.
     pub fn next_termination(&mut self, timeout: Duration) -> Result<Option<CommandTermination>> {
-        self.take_termination(timeout, None)
+        self.take_termination(timeout, |_| true)
     }
 
-    /// The command termination for one `ctlNum`, waiting up to `timeout`.
+    /// The command termination for command `ctl_num` on `object` (`LD/LN.DO`), waiting up to
+    /// `timeout`.
     ///
-    /// A client with two commands in flight gets two terminations, and the only thing tying
-    /// each to its command is the sequence number both carry — so taking "the next one" would
-    /// hand the second command's answer to the first. Terminations for other commands, and
-    /// every report, stay queued.
-    pub fn next_termination_for(&mut self, ctl_num: u8, timeout: Duration) -> Result<Option<CommandTermination>> {
-        self.take_termination(timeout, Some(ctl_num))
+    /// A client with two commands in flight gets two terminations, so taking "the next one"
+    /// could hand the second command's answer to the first. Terminations for other commands,
+    /// and every report, stay queued.
+    pub fn next_termination_for(&mut self, object: &str, ctl_num: u8, timeout: Duration) -> Result<Option<CommandTermination>> {
+        let parsed = ObjectReference::parse(object)?;
+        let (domain, item) = parsed.to_mms(Fc::CO);
+        let object = format!("{domain}/{item}");
+        self.take_termination(timeout, |t| t.answers(&object, ctl_num))
     }
 
-    fn take_termination(&mut self, timeout: Duration, ctl_num: Option<u8>) -> Result<Option<CommandTermination>> {
-        let wanted = move |u: &Unsolicited| match u {
-            Unsolicited::CommandTermination(t) => ctl_num.is_none_or(|n| t.ctl_num() == n),
-            _ => false,
-        };
+    /// Forget queued terminations of an earlier command with the same object and `ctlNum`.
+    pub(crate) fn discard_terminations(&mut self, object: &str, ctl_num: u8) {
+        self.unsolicited.retain(|u| !u.termination().is_some_and(|t| t.answers(object, ctl_num)));
+    }
+
+    fn take_termination(&mut self, timeout: Duration, answers: impl Fn(&CommandTermination) -> bool) -> Result<Option<CommandTermination>> {
+        let wanted = move |u: &Unsolicited| u.termination().is_some_and(&answers);
         Ok(self.take_unsolicited(timeout, wanted)?.and_then(|u| match u {
             Unsolicited::CommandTermination(t) => Some(*t),
             _ => None,
@@ -700,19 +753,31 @@ impl<S: Read + Write> Client<S> {
         self.unsolicited.len()
     }
 
+    /// Unsolicited PDUs dropped because the application did not take them in time
+    /// ([`ClientConfig::unsolicited_capacity`]). For a buffered control block, resume from the
+    /// last `EntryID` seen to get them again.
+    pub const fn unsolicited_dropped(&self) -> u64 {
+        self.unsolicited_dropped
+    }
+
     /// Take the first queued item `wanted` accepts, reading from the socket until `timeout`
     /// if none is there. Everything it rejects stays in the queue, in order.
     fn take_unsolicited(&mut self, timeout: Duration, wanted: impl Fn(&Unsolicited) -> bool) -> Result<Option<Unsolicited>> {
-        let deadline = StdInstant::now() + timeout;
+        let deadline = deadline_after(timeout);
         loop {
+            // What arrived before the association ended is handed over before the error is.
+            let drained = self.drain_events();
             if let Some(i) = self.unsolicited.iter().position(&wanted) {
                 return Ok(self.unsolicited.remove(i));
             }
-            if StdInstant::now() >= deadline || !self.assoc.is_established() {
+            drained?;
+            if !self.assoc.is_established() {
+                return Err(Error::Io(String::from("the association is closed")));
+            }
+            if StdInstant::now() >= deadline {
                 return Ok(None);
             }
             self.read_once(deadline.saturating_duration_since(StdInstant::now()))?;
-            self.drain_events()?;
         }
     }
 
@@ -731,6 +796,8 @@ impl<S: Read + Write> Client<S> {
             // The peer's confirmation is worth a short wait and nothing more: the association
             // is over either way, and a server that never answers must not hang a tool.
             let _ = self.pump_while(|a| !matches!(a.state(), crate::proto::mms::association::State::Closed), Duration::from_secs(2));
+            // The FINISH that follows the peer's agreement.
+            let _ = self.flush();
         }
         Ok(())
     }
@@ -763,7 +830,10 @@ impl<S: Read + Write> Client<S> {
     }
 
     fn read_access_results(&mut self, access: &VariableAccess<'_>) -> Result<Vec<Result<Value>>> {
-        let pdu = self.call(&ConfirmedRequest::Read { specification_with_result: false, access: access.clone() })?;
+        // A named list is read with its specification, as other clients do: IEC61850bean
+        // refuses the request without it, and the names cost one answer little.
+        let specification_with_result = matches!(access, VariableAccess::VariableListName(_));
+        let pdu = self.call(&ConfirmedRequest::Read { specification_with_result, access: access.clone() })?;
         let Mms::ConfirmedResponse { service: ConfirmedResponse::Read { results, .. }, .. } = Mms::parse(&pdu, &self.limits)? else {
             return Err(Error::InvalidValue("not a Read response"));
         };
@@ -781,37 +851,15 @@ impl<S: Read + Write> Client<S> {
             .collect())
     }
 
-    /// Write several references in one `Write`, keeping the per-value failures.
-    ///
-    /// Every reference must be in **MMS form** and carry its own functional constraint. The
-    /// callers are the control-block and setting-group helpers, which build the names
-    /// themselves, so there is no caller-supplied `fc` to fall back on — and a default would
-    /// be silently wrong now that the constraint decides whether a write is allowed at all:
-    /// a dotted reference defaulted to `ST` is a write a conforming server refuses.
-    pub(crate) fn write_many(&mut self, writes: &[(String, Value)]) -> Result<Vec<Result<()>>> {
-        let mut encoded = Vec::with_capacity(writes.len());
+    /// Write attributes whose references, in MMS form, carry their own functional constraint —
+    /// what the control-block helpers build. The first refusal is the result.
+    pub(crate) fn write_named(&mut self, writes: &[(String, Value)]) -> Result<()> {
         let mut items = Vec::with_capacity(writes.len());
         for (reference, value) in writes {
             let fc = ObjectReference::parse(reference)?.fc.ok_or(Error::InvalidReference("a write needs a functional constraint"))?;
-            items.push(Addressed::of(reference, fc)?);
-            encoded.push(Value::encode_all(core::slice::from_ref(value))?);
+            items.push((reference.as_str(), fc, value));
         }
-        let access = VariableAccess::ListOfVariable(items.iter().map(Addressed::spec).collect());
-        let mut elements = Vec::with_capacity(encoded.len());
-        for bytes in &encoded {
-            elements.push(crate::ber::Cursor::new(bytes).next_required()?);
-        }
-        let pdu = self.call(&ConfirmedRequest::Write { access, values: elements })?;
-        let Mms::ConfirmedResponse { service: ConfirmedResponse::Write(results), .. } = Mms::parse(&pdu, &self.limits)? else {
-            return Err(Error::InvalidValue("not a Write response"));
-        };
-        Ok(results
-            .iter()
-            .map(|r| match r {
-                crate::proto::mms::WriteResult::Success => Ok(()),
-                crate::proto::mms::WriteResult::Failure(code) => Err(Error::DataAccess(*code)),
-            })
-            .collect())
+        self.write_many(&items)?.into_iter().collect()
     }
 
     /// The next `ctlNum` for a control sequence: 0–255, wrapping.
@@ -833,7 +881,7 @@ impl<S: Read + Write> Client<S> {
         let now = self.now();
         let invoke_id = self.assoc.call(now, service)?;
         self.flush()?;
-        let mut deadline = StdInstant::now() + self.request_timeout;
+        let mut deadline = deadline_after(self.request_timeout);
         loop {
             if let Some(pdu) = self.take_answer(invoke_id)? {
                 return Ok(pdu);
@@ -844,6 +892,8 @@ impl<S: Read + Write> Client<S> {
                 deadline = at + self.request_timeout;
             }
             if StdInstant::now() >= deadline {
+                // Nobody is waiting for it any more, so it must not keep its slot.
+                self.assoc.abandon(invoke_id);
                 return Err(Error::Io(String::from("request timed out")));
             }
             self.read_once(deadline.saturating_duration_since(StdInstant::now()))?;
@@ -855,6 +905,9 @@ impl<S: Read + Write> Client<S> {
         let mut answer = None;
         while let Some(event) = self.assoc.poll_event() {
             match event {
+                // The answer is in hand: what the peer did afterwards does not undo it, and the
+                // next call reports a closed association.
+                AssociationEvent::Closed(_) | AssociationEvent::Rejected { invoke_id: None, .. } if answer.is_some() => {}
                 AssociationEvent::Response { invoke_id: id, pdu } if id == invoke_id => {
                     // A confirmed error is an answer too, and a more useful one than silence.
                     if let Mms::ConfirmedError { error, .. } = Mms::parse(&pdu, &self.limits)? {
@@ -911,7 +964,11 @@ impl<S: Read + Write> Client<S> {
                 | AssociationEvent::Established(_) => {}
             }
         }
-        self.flush()?;
+        if answer.is_none() {
+            self.flush()?;
+        } else {
+            let _ = self.flush();
+        }
         Ok(answer)
     }
 
@@ -935,8 +992,9 @@ impl<S: Read + Write> Client<S> {
         };
         // The queue is bounded for the same reason the cores' event queues are: a client
         // that stops draining must not grow memory without limit.
-        if self.unsolicited.len() >= 256 {
+        if self.unsolicited.len() >= self.unsolicited_capacity {
             self.unsolicited.pop_front();
+            self.unsolicited_dropped = self.unsolicited_dropped.saturating_add(1);
         }
         self.unsolicited.push_back(item);
     }
@@ -991,6 +1049,9 @@ impl<S: Read + Write> Client<S> {
                 let buf = core::mem::take(&mut self.rx);
                 self.assoc.on_bytes(now, buf.get(..n).unwrap_or(&[]));
                 self.rx = buf;
+                // Time passes on a busy socket too: without this, a stream of reports would
+                // keep an unanswered request's slot for ever.
+                self.assoc.on_timeout(now);
                 Ok(())
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
@@ -1004,7 +1065,7 @@ impl<S: Read + Write> Client<S> {
 
     /// Read and feed until `keep_going` says stop, or the deadline passes.
     fn pump_while(&mut self, keep_going: impl Fn(&Association) -> bool, timeout: Duration) -> Result<()> {
-        let deadline = StdInstant::now() + timeout;
+        let deadline = deadline_after(timeout);
         while keep_going(&self.assoc) {
             if StdInstant::now() >= deadline {
                 return Err(Error::Io(String::from("timed out waiting for the peer")));
@@ -1017,10 +1078,19 @@ impl<S: Read + Write> Client<S> {
 
     fn flush(&mut self) -> Result<()> {
         let stream = self.stream.as_mut().ok_or(Error::InvalidValue("association released"))?;
+        let mut result = Ok(());
         while let Some(packet) = self.assoc.poll_transmit() {
-            stream.write_all(packet).map_err(|e| Error::Io(e.to_string()))?;
+            result = stream.write_all(packet);
+            if result.is_err() {
+                break;
+            }
         }
-        stream.flush().map_err(|e| Error::Io(e.to_string()))
+        if let Err(e) = result.and_then(|()| stream.flush()) {
+            // Part of a packet may be on the wire, and nothing after it would be understood.
+            self.assoc.abort();
+            return Err(Error::Io(e.to_string()));
+        }
+        Ok(())
     }
 
     /// The association's notion of now, on a monotonic clock this client owns.
@@ -1126,6 +1196,12 @@ fn with_default_port(addr: &str) -> String {
 /// ceiling, or a server that never answers blocks the caller for ever.
 fn request_timeout(cfg: &AssociationConfig) -> Duration {
     Duration::from_millis(if cfg.request_timeout_ms == 0 { 30_000 } else { cfg.request_timeout_ms })
+}
+
+/// `timeout` from now; a timeout too long to represent never expires in practice.
+fn deadline_after(timeout: Duration) -> StdInstant {
+    let now = StdInstant::now();
+    now.checked_add(timeout).unwrap_or_else(|| now + Duration::from_secs(u64::from(u32::MAX)))
 }
 
 /// The reject as the error a caller sees.

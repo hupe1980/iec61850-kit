@@ -360,9 +360,9 @@ mod tests {
 
     #[test]
     fn a_tag_number_that_does_not_fit_is_refused_rather_than_wrapped() {
-        // Five groups of seven bits is 35, and the number is a `u32`: the old check used
-        // `checked_shl(7)`, which never fails, so `9F FF FF FF FF 7F` decoded as a wrapped
-        // tag number and two different tags compared equal.
+        // Five groups of seven bits is 35, and the number is a `u32`. `checked_shl(7)`
+        // never fails, so it cannot be the check: `9F FF FF FF FF 7F` would wrap and two
+        // different tags compare equal.
         assert!(Cursor::new(&[0x9F, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00]).next_required().is_err());
         // Six groups is a tag number nothing can represent, and it must stop rather than
         // read on into the length octet.

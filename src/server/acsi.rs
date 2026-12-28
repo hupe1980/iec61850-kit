@@ -14,34 +14,26 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::control::{ControlHook, Controls, Termination};
-use super::files::{FileInfo, FileStore, NoFiles};
+use super::control::{CommandId, ControlHook, Controls, Termination};
+use super::files::{FileInfo, FileReader, FileStore, NoFiles};
 use super::ied::{DATA_ACCESS_DENIED, DATA_ACCESS_NON_EXISTENT, Ied};
 use super::log::Logs;
-use super::rcb::{Engine, Outgoing};
+use super::rcb::{DEFAULT_MAX_PDU, Engine, Outgoing};
 use super::sg::SettingGroups;
 use super::tracking::{self, Tracking};
 use super::tree;
 use crate::ber::{Cursor, Encoder};
 use crate::common::{Clock, EntryTime, Error, Instant, Now, Result, ServiceError, ServiceType, SystemClock, Tracked, TrackingCdc};
 use alloc::boxed::Box;
-
-/// The `EntryID` a client wrote into a buffered control block, as the number the engine
-/// counts with.
-fn entry_id_of(v: &Value) -> Option<u64> {
-    match v {
-        Value::OctetString(b) if b.len() == 8 => <[u8; 8]>::try_from(b.as_slice()).ok().map(u64::from_be_bytes),
-        _ => None,
-    }
-}
+use std::io::Read;
 
 /// What the server knows about one open association.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Peer {
     /// The peer's network address, as a report control block's `Owner` publishes it.
     identity: Vec<u8>,
-    /// The largest MMS PDU it agreed to accept.
-    max_pdu: usize,
+    /// The largest MMS PDU it agreed to accept, once `Initiate` has settled it.
+    max_pdu: Option<usize>,
     /// Whether it presented the server's ACSE password.
     authenticated: bool,
 }
@@ -77,6 +69,7 @@ fn page_budget(max_pdu: usize) -> usize {
 pub type AssocId = u64;
 use crate::proto::data::Value;
 use crate::proto::mms::file::FileName;
+use crate::proto::mms::file_error;
 use crate::proto::mms::reject::{self, Reject, RejectReason};
 use crate::proto::mms::typespec::TypeSpec;
 use crate::proto::mms::{
@@ -118,8 +111,14 @@ pub enum Answer {
         /// Whether the server has more to give.
         more: bool,
     },
-    /// `Read`: one result per variable, a `DataAccessError` code where it failed.
-    Read(Vec<core::result::Result<Value, i64>>),
+    /// `Read`.
+    Read {
+        /// The request's own access specification, encoded, when it asked for it back
+        /// (`specificationWithResult`).
+        access: Option<Vec<u8>>,
+        /// One result per variable, a `DataAccessError` code where it failed.
+        results: Vec<core::result::Result<Value, i64>>,
+    },
     /// `Write`: one result per value.
     Write(Vec<core::result::Result<(), i64>>),
     /// `GetNamedVariableListAttributes`.
@@ -216,19 +215,21 @@ pub enum Answer {
 /// have to outlive the borrowed response that points into them.
 type EncodedEntry = (Vec<Vec<u8>>, Vec<u8>, Option<Vec<u8>>);
 
-/// One open `FileRead` handle: a name and a position, never a copy of the file.
-///
-/// An `frsmID` is a server-side resource a client can ask for repeatedly, so what it costs
-/// the server has to be a constant rather than the size of whatever it names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One file a client has open. The reader holds the file it opened, never a copy of it: an
+/// `frsmID` is a server-side resource a client can ask for repeatedly, so what it costs the
+/// server has to be a constant rather than the size of whatever it names.
 struct FileHandle {
     frsm_id: i32,
     assoc: AssocId,
-    path: String,
-    /// Octets already delivered — the offset the next `FileRead` starts at.
-    delivered: u64,
-    /// The size the file had when it was opened, for the `moreFollows` decision.
-    size: u32,
+    reader: Box<dyn FileReader>,
+    /// Octets of the size announced at the open that are still to be delivered.
+    left: u64,
+}
+
+impl core::fmt::Debug for FileHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FileHandle").field("frsm_id", &self.frsm_id).field("assoc", &self.assoc).field("left", &self.left).finish_non_exhaustive()
+    }
 }
 
 /// `errorClass` choice tags of ISO 9506 `ServiceError`.
@@ -330,7 +331,7 @@ impl Answer {
                     journal.push((values, e.entry_id.to_be_bytes().to_vec(), reason));
                 }
             }
-            Answer::Read(results) => {
+            Answer::Read { results, .. } => {
                 for r in results {
                     scratch.push(match r {
                         Ok(v) => Value::encode_all(core::slice::from_ref(v))?,
@@ -354,7 +355,8 @@ impl Answer {
                 ConfirmedResponse::GetCapabilityList { capabilities: capabilities.iter().map(String::as_str).collect(), more_follows: *more }
             }
             Answer::NameList { names, more } => ConfirmedResponse::GetNameList { identifiers: names.iter().map(String::as_str).collect(), more_follows: *more },
-            Answer::Read(results) => {
+            Answer::Read { access, results } => {
+                let access = access.as_deref().map(|bytes| VariableAccess::parse(&Cursor::new(bytes).next_required()?)).transpose()?;
                 let mut out = Vec::with_capacity(results.len());
                 for (r, bytes) in results.iter().zip(&scratch) {
                     out.push(match r {
@@ -362,7 +364,7 @@ impl Answer {
                         Err(code) => AccessResult::Failure(*code),
                     });
                 }
-                ConfirmedResponse::Read { access: None, results: out }
+                ConfirmedResponse::Read { access, results: out }
             }
             Answer::Write(results) => ConfirmedResponse::Write(
                 results.iter().map(|r| r.as_ref().map_or_else(|code| WriteResult::Failure(*code), |()| WriteResult::Success)).collect(),
@@ -433,14 +435,15 @@ pub struct AcsiConfig {
     /// The octet budget one `GetNameList` page may fill. A page larger than the negotiated
     /// MMS PDU is a response the peer rejects, so this is set from the association.
     pub name_list_budget: usize,
-    /// Data sets one association may create.
+    /// Data sets the clients may create, all together.
     pub max_created_data_sets: usize,
     /// File handles one association may hold open. An `frsmID` is a server-side resource and
     /// a client that opens without closing must run out rather than the server.
     pub max_file_handles: usize,
-    /// Octets one `FileRead` returns.
+    /// Octets one `FileRead` returns at most; less when the client's PDU is smaller.
     pub file_chunk: usize,
-    /// Entries one `ReadJournal` answers with before it says `moreFollows`.
+    /// Entries one `ReadJournal` answers with at most before it says `moreFollows`; less when
+    /// the client's PDU does not hold them.
     pub max_log_entries: usize,
     /// What `Status` answers as `vmdLogicalStatus`; see [`vmd_logical`].
     pub vmd_logical_status: i64,
@@ -511,7 +514,7 @@ pub struct Acsi {
     /// Where its files come from. `NoFiles` by default: an IED that has none should say so
     /// rather than expose a filesystem by accident.
     files: Box<dyn FileStore>,
-    /// Open file handles. Each is a name and a position, never a copy of the file.
+    /// Open file handles.
     handles: Vec<FileHandle>,
     next_frsm: i32,
     cfg: AcsiConfig,
@@ -519,9 +522,6 @@ pub struct Acsi {
     /// the model plus the data sets a client has created, and rebuilding it per page turns a
     /// browse into a quadratic walk of the whole model.
     names: BTreeMap<String, Vec<String>>,
-    /// Reports produced *inside* a request — a buffered block replaying what it kept — which
-    /// must go out after the response to that request rather than in the middle of it.
-    deferred: Vec<Outgoing>,
     /// What each open association calls itself, for a report control block's `Owner`.
     ///
     /// `Owner` is the Edition 2 attribute that says *who* has a block reserved, and it is how
@@ -569,7 +569,6 @@ impl Acsi {
             next_frsm: 1,
             cfg,
             names: BTreeMap::new(),
-            deferred: Vec::new(),
             peers: BTreeMap::new(),
             clock: Box::new(SystemClock),
             obtains,
@@ -625,9 +624,24 @@ impl Acsi {
         self.controls.on_control(hook);
     }
 
-    /// How long a select-before-operate selection is held before it expires.
+    /// How the command `id`, which the hook answered with
+    /// [`Execution::Pending`](super::Execution::Pending), ended. The client is told by the next
+    /// [`Acsi::commit`], after the reports of the status committed before this.
+    ///
+    /// False when no such command is running: it was cancelled or ran out of time.
+    pub fn complete_control(&mut self, id: CommandId, outcome: core::result::Result<(), crate::proto::mms::control::AddCause>) -> bool {
+        self.controls.complete(id, outcome)
+    }
+
+    /// How long a select-before-operate selection is held on an object whose model does not say.
     pub fn set_sbo_timeout_ms(&mut self, ms: u64) {
         self.controls.set_sbo_timeout_ms(ms);
+    }
+
+    /// How far a command's `T` may lie from this server's clock; see
+    /// [`Controls::set_max_command_age`].
+    pub fn set_max_command_age(&mut self, limit: Option<core::time::Duration>) {
+        self.controls.set_max_command_age(limit);
     }
 
     /// Serve files from `store`. Without one the server has no files, which is the default.
@@ -679,14 +693,19 @@ impl Acsi {
     /// server's configured size is an upper bound and not an agreement.
     pub fn set_association_max_pdu(&mut self, assoc: AssocId, max_pdu: usize) {
         if let Some(peer) = self.peers.get_mut(&assoc) {
-            peer.max_pdu = max_pdu;
+            peer.max_pdu = Some(max_pdu);
         }
         self.reports.set_max_pdu(assoc, max_pdu);
     }
 
-    /// The `GetNameList` page budget for one association.
+    /// The largest MMS PDU `assoc` accepts.
+    fn max_pdu(&self, assoc: AssocId) -> usize {
+        self.peers.get(&assoc).and_then(|p| p.max_pdu).unwrap_or(DEFAULT_MAX_PDU)
+    }
+
+    /// What one page of names may fill for one association.
     fn page_budget(&self, assoc: AssocId) -> usize {
-        self.peers.get(&assoc).map_or(self.cfg.name_list_budget, |p| page_budget(p.max_pdu))
+        self.peers.get(&assoc).and_then(|p| p.max_pdu).map_or(self.cfg.name_list_budget, page_budget)
     }
 
     /// Answer one confirmed request.
@@ -714,7 +733,7 @@ impl Acsi {
                 }
             }
             ConfirmedRequest::GetNameList { object_class, scope, continue_after } => self.name_list(assoc, *object_class, *scope, *continue_after),
-            ConfirmedRequest::Read { access, .. } => self.read(assoc, now, access),
+            ConfirmedRequest::Read { specification_with_result, access } => self.read(assoc, now, access, *specification_with_result),
             ConfirmedRequest::Write { access, values } => self.write(assoc, now, access, values),
             ConfirmedRequest::GetNamedVariableListAttributes(name) => self.data_set_attributes(name),
             ConfirmedRequest::GetVariableAccessAttributes(name) => self.variable_type(name),
@@ -731,7 +750,7 @@ impl Acsi {
                 answer
             }
             ConfirmedRequest::FileDirectory { specification, continue_after } => {
-                self.file_directory(specification.map(|n| n.display()).as_deref(), continue_after.map(|n| n.display()).as_deref())
+                self.file_directory(assoc, specification.map(|n| n.display()).as_deref(), continue_after.map(|n| n.display()).as_deref())
             }
             ConfirmedRequest::FileOpen { name, position } => self.file_open(assoc, &name.display(), *position),
             ConfirmedRequest::FileRead(frsm_id) => self.file_read(assoc, *frsm_id),
@@ -739,7 +758,7 @@ impl Acsi {
             ConfirmedRequest::FileDelete(name) => self.file_delete(assoc, &name.display()),
             ConfirmedRequest::ObtainFile { source_server, source, destination } => self.obtain_file(assoc, now, source_server.is_some(), source, destination),
             ConfirmedRequest::ReadJournal(request) => {
-                let answer = self.read_journal(request);
+                let answer = self.read_journal(assoc, request);
                 self.track_log_query(assoc, now, request, &answer);
                 answer
             }
@@ -752,37 +771,50 @@ impl Acsi {
     ///
     /// Returns the unconfirmed PDUs to send and the association each belongs to: a report
     /// goes only to the client that enabled the control block, which is the whole point of
-    /// `RptEna` being per-block rather than per-server.
+    /// `RptEna` being per-block rather than per-server. The entries of a *buffered* block are
+    /// not among them: they wait for [`Acsi::next_buffered`].
     pub fn commit(&mut self, now: Instant) -> Vec<(AssocId, Vec<u8>)> {
         let dirty = self.ied.take_dirty();
         // The process bus first: a state change is a GOOSE before it is a report.
         let utc = self.clock.now();
         self.pubs().on_commit(&self.ied, &dirty, now, utc);
-        let wall = self.now(now).entry();
-        // Logging first: a log entry records what the model held at the moment of the change,
-        // and the report engine writes counters back into the model as it publishes.
-        self.logs.commit(&mut self.ied, &dirty, wall);
-        let mut out = self.reports.commit(&mut self.ied, &dirty, wall, now);
-        out.extend(core::mem::take(&mut self.deferred));
-        out.extend(self.controls.take_pending().into_iter().map(|Termination { assoc, pdu }| Outgoing { assoc, pdu }));
-        out.into_iter().map(|Outgoing { assoc, pdu }| (assoc, pdu)).collect()
+        let wall = Now::new(now, utc).entry();
+        // Logging before reporting: a log entry records what the model held at the moment of the
+        // change, and the report engine writes counters back into the model as it publishes.
+        self.logs.commit(&mut self.ied, &dirty, wall, now);
+        let mut out: Vec<_> = self.reports.commit(&mut self.ied, &dirty, wall, now).into_iter().map(|Outgoing { assoc, pdu }| (assoc, pdu)).collect();
+        // Last, so that a client sees the new status before it is told the command ended.
+        out.extend(self.controls.take_pending().into_iter().map(|Termination { assoc, pdu }| (assoc, pdu)));
+        out
+    }
+
+    /// The next buffered report for `assoc`, as the PDUs of its segments; empty when nothing is
+    /// waiting.
+    ///
+    /// Taking it counts as delivering it, so take one only when the last has left: what is still
+    /// in the buffer when the association breaks is there when the client comes back.
+    pub fn next_buffered(&mut self, assoc: AssocId) -> Vec<Vec<u8>> {
+        self.reports.next_buffered(&mut self.ied, assoc)
     }
 
     /// Time passed: emit whatever a gathering window or an integrity period has made due.
     pub fn on_timeout(&mut self, now: Instant) -> Vec<(AssocId, Vec<u8>)> {
         self.pubs().on_timeout(now);
+        self.on_model_timeout(now)
+    }
+
+    /// [`Acsi::on_timeout`] without the process bus, which has a thread of its own in a server.
+    pub(crate) fn on_model_timeout(&mut self, now: Instant) -> Vec<(AssocId, Vec<u8>)> {
         self.controls.on_timeout(&mut self.ied, now);
         // An edit reservation nobody released: `ResvTms` is what ends it.
         self.groups.on_timeout(&mut self.ied, now);
+        let wall = self.now(now).entry();
+        let mut out: Vec<_> = self.reports.on_timeout(&mut self.ied, wall, now).into_iter().map(|Outgoing { assoc, pdu }| (assoc, pdu)).collect();
         // …and a report control block's, which is the other half of §15.3.2.2.2.
         self.track_released(now);
-        let wall = self.now(now).entry();
-        let mut out = self.reports.on_timeout(&mut self.ied, wall, now);
-        // A selection that expired on this tick owes the client a `CommandTermination`, and
-        // nothing else will collect it: `commit` only runs when the model changes, and an
-        // abandoned select changes nothing.
-        out.extend(self.controls.take_pending().into_iter().map(|Termination { assoc, pdu }| Outgoing { assoc, pdu }));
-        let mut out: Vec<(AssocId, Vec<u8>)> = out.into_iter().map(|Outgoing { assoc, pdu }| (assoc, pdu)).collect();
+        // A command whose time had come has changed the model, and an integrity period has a log
+        // entry due.
+        out.extend(self.commit(now));
         // A client that stalls a transfer fails its own `ObtainFile`, and nothing else.
         for finished in self.obtains.on_timeout(now) {
             let assoc = finished.0;
@@ -795,10 +827,13 @@ impl Acsi {
 
     /// When the server next needs [`Acsi::on_timeout`].
     pub fn next_timeout(&self) -> Option<Instant> {
-        // Both layers own deadlines: a report's gathering window or integrity period, and a
-        // selection expiry or a time-activated command. Reporting only one of them is how an
-        // event loop sleeps through the other.
-        [self.reports.next_timeout(), self.controls.next_timeout(), self.groups.next_timeout(), self.obtains.next_timeout(), self.pubs().next_timeout()]
+        self.next_model_timeout().into_iter().chain(self.pubs().next_timeout()).min()
+    }
+
+    /// When [`Acsi::on_model_timeout`] is next due. Every layer owns deadlines, and leaving one
+    /// out is how an event loop sleeps through it.
+    pub(crate) fn next_model_timeout(&self) -> Option<Instant> {
+        [self.reports.next_timeout(), self.controls.next_timeout(), self.groups.next_timeout(), self.logs.next_timeout(&self.ied), self.obtains.next_timeout()]
             .into_iter()
             .flatten()
             .min()
@@ -849,8 +884,8 @@ impl Acsi {
     /// `identity` is what a report control block's `Owner` will carry while this association
     /// has one enabled — the peer's network address, in the octets the transport reports.
     pub fn on_association_opened(&mut self, assoc: AssocId, identity: Vec<u8>) {
-        let max_pdu = self.cfg.name_list_budget.saturating_add(100);
-        self.peers.insert(assoc, Peer { identity, max_pdu, authenticated: false });
+        self.reports.on_association_opened(assoc, identity.clone());
+        self.peers.insert(assoc, Peer { identity, max_pdu: None, authenticated: false });
     }
 
     /// Whether `assoc` presented the server's ACSE password, which the association decided.
@@ -903,7 +938,6 @@ impl Acsi {
     /// that can be refused is refused here, before a single request goes toward the client.
     fn obtain_file(&mut self, assoc: AssocId, now: Instant, third_party: bool, source: &FileName<'_>, destination: &FileName<'_>) -> Answer {
         use super::obtain::Refusal;
-        use crate::proto::mms::file_error;
         let refuse = |f: Refusal| Answer::ObtainFileError { class: f.class, code: f.code, side: f.side };
         if !self.may_write_files(assoc) {
             return refuse(Refusal::destination(file_error::FILE_ACCESS_DENIED));
@@ -933,30 +967,15 @@ impl Acsi {
     /// control block a client reserved with `ResvTms` stays that client's for the seconds the
     /// attribute names, so it is still there when the client reconnects.
     pub fn on_association_closed(&mut self, assoc: AssocId, now: Instant) {
-        // Every block this association had a claim on, asked *before* the claim is dropped.
-        let held = self.reports.held_by(assoc);
         self.reports.on_association_closed(&mut self.ied, assoc, now);
-        // `Owner` names a client, so it has to stop naming one that has gone — but a
-        // `ResvTms` reservation deliberately outlives its association, and while it does
-        // the block is still that client's. So the answer is recomputed rather than cleared:
-        // an operator asking who holds the block gets the truth in both cases.
-        for block in held {
-            let reference = alloc::format!("{block}$Owner");
-            if self.ied.value(&reference).is_none() {
-                continue;
-            }
-            let identity = self.reports.holder(&block).and_then(|id| self.peers.get(&id)).map(|p| p.identity.clone()).unwrap_or_default();
-            let _ = self.ied.set_internal(&reference, Value::OctetString(identity));
-        }
         // IEC 61850-7-2 §15.3.2.2.2 names exactly this as an `InternalChange`: `RptEna` at the
         // loss of an association. It carries no `originatorID`, because there is no client
         // behind it — the server did it, and saying otherwise would name a client for a change
         // it did not make.
         self.track_released(now);
-        // Last, because the lines above still need to know what this peer called itself.
         self.peers.remove(&assoc);
         self.controls.on_association_closed(assoc);
-        self.groups.on_association_closed(assoc);
+        self.groups.on_association_closed(&mut self.ied, assoc);
         // A file half received from a client that has gone is discarded, never stored.
         self.obtains.on_closed(assoc);
         // A file handle is a server-side resource; an association that goes away without
@@ -1014,7 +1033,7 @@ impl Acsi {
 
     // ---- read and write -------------------------------------------------------------
 
-    fn read(&mut self, assoc: AssocId, now: Instant, access: &VariableAccess<'_>) -> Answer {
+    fn read(&mut self, assoc: AssocId, now: Instant, access: &VariableAccess<'_>, with_specification: bool) -> Answer {
         let names = match self.access_names(access) {
             Ok(names) => names,
             Err(answer) => return answer,
@@ -1030,20 +1049,22 @@ impl Acsi {
             };
             out.push(match self.select_reference(assoc, now, reference) {
                 Some(v) => Ok(v),
-                None => self.read_reference(assoc, reference),
+                None => self.read_reference(reference),
             });
         }
-        Answer::Read(out)
+        let mut specification = Encoder::new();
+        let access = (with_specification && access.write(&mut specification).is_ok()).then(|| specification.into_vec());
+        Answer::Read { access, results: out }
     }
 
-    fn read_reference(&self, assoc: AssocId, reference: &str) -> core::result::Result<Value, i64> {
+    fn read_reference(&self, reference: &str) -> core::result::Result<Value, i64> {
         let Some((domain, item)) = reference.split_once('/') else { return Err(DATA_ACCESS_NON_EXISTENT) };
         // `GetEditSGValue` is rejected while no group is selected (IEC 61850-7-2 §11): with
         // `EditSG = 0` there is no edit copy, and handing back the scratch the model was
         // seeded with would tell a client it is looking at a setting group when it is not.
         // This is the read half of the rule `on_edit_write` enforces for writes.
         if self.ied.node_at(reference).and_then(|n| n.fc) == Some(crate::common::Fc::SE) {
-            self.groups.on_edit_read(assoc, &self.ied, reference)?;
+            self.groups.on_edit_read(reference)?;
         }
         self.ied.read(domain, item).ok_or(DATA_ACCESS_NON_EXISTENT)
     }
@@ -1210,7 +1231,18 @@ impl Acsi {
             return;
         }
         let event = self.tracked_write(assoc, reference, result);
-        let extra = if event.cdc == TrackingCdc::Cts { self.control_tracking_values(value) } else { Vec::new() };
+        let extra = if event.cdc == TrackingCdc::Cts {
+            self.control_tracking_values(value)
+        } else {
+            // A command never shows in its attribute, so what the client wrote is only here.
+            let command = match reference.rsplit_once(tree::SEP) {
+                Some((_, "GI")) => Some("gi"),
+                Some((_, "PurgeBuf")) => Some("purgeBuf"),
+                Some((_, "CnfEdit")) => Some("cnfEdit"),
+                _ => None,
+            };
+            command.zip(value.cloned()).into_iter().collect()
+        };
         let at = self.now(now);
         let borrowed: Vec<(&str, Value)> = extra.iter().map(|(k, v)| (*k, v.clone())).collect();
         self.tracking.record_with(&mut self.ied, &event, &borrowed, at);
@@ -1230,7 +1262,7 @@ impl Acsi {
             out.push(("operTm", Value::UtcTime(at)));
         }
         out.push(("origin", request.origin.to_value()));
-        out.push(("ctlNum", Value::Unsigned(u64::from(request.ctl_num))));
+        out.extend(request.ctl_num.map(|n| ("ctlNum", Value::Unsigned(u64::from(n)))));
         out.push(("T", Value::UtcTime(request.t)));
         out.push(("Test", Value::Boolean(request.test)));
         out.push(("Check", request.check.to_value()));
@@ -1283,9 +1315,6 @@ impl Acsi {
 
     /// One write, with whatever behaviour the reference's functional constraint gives it.
     fn write_reference(&mut self, assoc: AssocId, now: Instant, reference: &str, value: Value) -> core::result::Result<(), i64> {
-        // A write *inside* a control block is a service, not a store: it reserves the block,
-        // enables reporting, asks for a general interrogation or is refused because the block
-        // is running. The value only reaches the store once the engine has agreed to it.
         // A control is a *service* on a structured variable under `CO`: a select, an operate
         // or a cancel, each with its own rules about who may do it and in what order.
         if let Some((object, attribute)) = Controls::split(reference)
@@ -1299,82 +1328,35 @@ impl Acsi {
         // of taste: `ST` and `MX` are what the process reports and a server that accepts a
         // write to them has let a client fake a breaker position with no breaker involved.
         self.ied.client_write_allowed(reference)?;
-        // The setting group control block, and the two constraints that reach a setting.
-        if let Some((block, attribute)) = self.groups.is_block(reference) {
-            let at = self.now(now);
-            self.groups.on_block_write(assoc, &mut self.ied, &block, &attribute, &value, at)?;
-            let result = self.ied.write_leaf(reference, value);
-            if result.is_ok() {
-                // `CnfEdit` is a command and the server puts it back, which it can only do
-                // once the client's `true` has actually reached the store.
-                self.groups.after_block_write(&mut self.ied, &block, &attribute);
+        // A write *inside* a control block is a service, not a store: it reserves the block,
+        // enables reporting, asks for a general interrogation or is refused because the block
+        // is running. The engine that owns the block stores what it agreed to.
+        if let Some((block, attribute)) = reference.rsplit_once(tree::SEP) {
+            if self.groups.has(block) {
+                let at = self.now(now);
+                return self.groups.on_block_write(assoc, &mut self.ied, block, attribute, &value, at);
             }
-            return result;
+            if self.reports.has(block) {
+                return self.reports.on_write(assoc, &mut self.ied, block, attribute, &value, now);
+            }
+            if self.logs.has_block(block) {
+                return self.logs.on_write(&mut self.ied, block, attribute, &value);
+            }
+            // Enabling a `GoCB` or `MSVCB` starts a publisher, which needs a data set the file
+            // says how to publish; a block that cannot is refused rather than enabled and silent.
+            if matches!(attribute, "GoEna" | "SvEna") && value == Value::Boolean(true) && self.pubs().refusal(block).is_some() {
+                return Err(super::ied::DATA_ACCESS_VALUE_INVALID);
+            }
         }
         match self.ied.node_at(reference).and_then(|n| n.fc) {
             // `SG` is what is in force: it changes by activating a group, never by a write.
-            Some(crate::common::Fc::SG) => return SettingGroups::on_active_write(),
-            Some(crate::common::Fc::SE) => {
-                self.groups.on_edit_write(assoc, &self.ied, reference)?;
-                return self.ied.write_leaf(reference, value);
-            }
+            Some(crate::common::Fc::SG) => return Err(DATA_ACCESS_DENIED),
+            Some(crate::common::Fc::SE) => self.groups.on_edit_write(assoc, reference)?,
             _ => {}
         }
-        // Enabling a `GoCB` or `MSVCB` starts a publisher, which needs a data set the file says
-        // how to publish; a block that cannot is refused here rather than enabled and silent.
-        if let Some((block, attribute)) = reference.rsplit_once(tree::SEP)
-            && matches!(attribute, "GoEna" | "SvEna")
-            && value == Value::Boolean(true)
-            && self.pubs().refusal(block).is_some()
-        {
-            return Err(super::ied::DATA_ACCESS_VALUE_INVALID);
-        }
-        if let Some((block, attribute)) = reference.rsplit_once(tree::SEP)
-            && self.reports.has(block)
-        {
-            self.reports.on_write(assoc, &mut self.ied, block, attribute, &value, now)?;
-            let result = self.ied.write_leaf(reference, value);
-            if result.is_ok() && matches!(attribute, "RptEna" | "Resv" | "ResvTms") {
-                self.publish_owner(assoc, block);
-            }
-            if result.is_ok() && attribute == "RptEna" && self.reports.owner(block) == Some(assoc) {
-                // Enabling a buffered block hands over whatever it kept while nobody was
-                // listening, resuming after the `EntryID` the client wrote if it wrote one.
-                let after = self.ied.value(&alloc::format!("{block}$EntryID")).and_then(entry_id_of);
-                let replay = self.reports.drain_buffer(&mut self.ied, block, after);
-                self.deferred.extend(replay);
-            }
-            return result;
-        }
-        self.write_value(reference, value)
-    }
-
-    /// Put the current holder of `block` into its `Owner`, or clear it when nobody holds it.
-    ///
-    /// Edition 2 added `Owner` so that an operator can see *which* client has a report control
-    /// block, which is the first question asked when a second one cannot enable it. A server
-    /// that publishes the attribute and never fills it in answers that question with silence.
-    fn publish_owner(&mut self, assoc: AssocId, block: &str) {
-        let reference = alloc::format!("{block}$Owner");
-        if self.ied.value(&reference).is_none() {
-            // An Edition 1 block has no `Owner` at all.
-            return;
-        }
-        let holder = self.reports.holder(block);
-        let identity = match holder {
-            Some(id) => self.peers.get(&id).map(|p| p.identity.clone()).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let _ = assoc;
-        let _ = self.ied.set_internal(&reference, Value::OctetString(identity));
-    }
-
-    /// A plain write into the value store, a structure component by component.
-    fn write_value(&mut self, reference: &str, value: Value) -> core::result::Result<(), i64> {
         self.ied.write(reference, value)
     }
 
-    /// The full MMS references a variable access names, expanding a data set.
     /// What each item of a variable access addresses, as a full reference.
     ///
     /// An item may carry an `alternateAccess`, which names a *part* of the variable — one
@@ -1476,8 +1458,8 @@ impl Acsi {
         for name in names {
             let ObjectName::DomainSpecific { domain, item } = name else { continue };
             let reference = alloc::format!("{domain}/{item}");
-            // A data set a publisher is sending must outlive the stream.
-            if self.pubs().publishes_data_set(&self.ied, &reference) {
+            // One a control block refers to stays, enabled or not.
+            if self.ied.blocks().iter().any(|b| self.ied.text(&b.reference, "DatSet") == Some(&reference)) {
                 matched += 1;
                 continue;
             }
@@ -1495,7 +1477,7 @@ impl Acsi {
 impl Acsi {
     // ---- files ----------------------------------------------------------------------
 
-    fn file_directory(&mut self, specification: Option<&str>, continue_after: Option<&str>) -> Answer {
+    fn file_directory(&self, assoc: AssocId, specification: Option<&str>, continue_after: Option<&str>) -> Answer {
         let all = self.files.list(specification);
         let start = match continue_after {
             None => 0,
@@ -1504,11 +1486,12 @@ impl Acsi {
                 None => return Answer::FileDirectory { entries: Vec::new(), more: false },
             },
         };
+        let budget = self.page_budget(assoc);
         let mut entries = Vec::new();
         let mut used = 0usize;
         for file in all.iter().skip(start) {
-            let cost = file.name.len() + file.modified.as_ref().map_or(0, String::len) + 16;
-            if !entries.is_empty() && used + cost > self.cfg.name_list_budget {
+            let cost = file.name.len() + file.modified.as_ref().map_or(0, String::len) + 32;
+            if !entries.is_empty() && used + cost > budget {
                 return Answer::FileDirectory { entries, more: true };
             }
             used += cost;
@@ -1521,33 +1504,34 @@ impl Acsi {
         if self.handles.iter().filter(|h| h.assoc == assoc).count() >= self.cfg.max_file_handles {
             return Answer::DENIED;
         }
-        let Some(info) = self.files.info(path) else { return Answer::NOT_FOUND };
-        // An open costs a path and two integers. Holding the file instead would make the
-        // server's memory the record's size times the number of handles a client chooses to
-        // open — a 200 MB record opened five times on ten associations is ten gigabytes.
-        let frsm_id = self.next_frsm;
-        self.next_frsm = self.next_frsm.wrapping_add(1).max(1);
+        let Some((info, mut reader)) = self.files.open(path) else { return Answer::NOT_FOUND };
         // `initialPosition` past the end is an empty file rather than an error, which is what
         // a client resuming a transfer of a file that shrank should see.
-        let delivered = u64::from(position).min(u64::from(info.size));
-        self.handles.push(FileHandle { frsm_id, assoc, path: String::from(path), delivered, size: info.size });
+        let start = position.min(info.size);
+        if start > 0 && reader.seek(std::io::SeekFrom::Start(u64::from(start))).is_err() {
+            return Answer::Error { class: error_class::FILE, code: file_error::OTHER };
+        }
+        let frsm_id = self.next_frsm;
+        self.next_frsm = self.next_frsm.wrapping_add(1).max(1);
+        self.handles.push(FileHandle { frsm_id, assoc, reader, left: u64::from(info.size - start) });
         Answer::FileOpen { frsm_id, size: info.size, modified: info.modified }
     }
 
     fn file_read(&mut self, assoc: AssocId, frsm_id: i32) -> Answer {
-        let chunk = self.cfg.file_chunk;
-        let Some(handle) = self.handles.iter().find(|h| h.frsm_id == frsm_id && h.assoc == assoc) else {
-            // A handle another association opened is not this one's to read.
-            return Answer::NOT_FOUND;
-        };
-        let (path, at) = (handle.path.clone(), handle.delivered);
-        // One chunk, read now. A file that vanished under an open handle is an empty last
-        // read rather than a panic or a stale copy.
-        let data = self.files.read_at(&path, at, chunk).unwrap_or_default();
+        // Room for the PDU around the chunk.
+        let chunk = self.cfg.file_chunk.min(self.max_pdu(assoc).saturating_sub(64)).max(1) as u64;
+        // A handle another association opened is not this one's to read.
         let Some(handle) = self.handles.iter_mut().find(|h| h.frsm_id == frsm_id && h.assoc == assoc) else { return Answer::NOT_FOUND };
-        handle.delivered = at.saturating_add(data.len() as u64);
-        let more = data.len() == chunk && handle.delivered < u64::from(handle.size);
-        Answer::FileRead { data, more }
+        let want = chunk.min(handle.left);
+        let mut data = Vec::new();
+        let read = handle.reader.by_ref().take(want).read_to_end(&mut data);
+        // A file that ends before the size the client was told was truncated under it, and a
+        // clean end would pass the piece off as the whole.
+        if read.is_err() || data.len() as u64 != want {
+            return Answer::Error { class: error_class::FILE, code: file_error::OTHER };
+        }
+        handle.left -= want;
+        Answer::FileRead { data, more: handle.left > 0 }
     }
 
     fn file_close(&mut self, assoc: AssocId, frsm_id: i32) -> Answer {
@@ -1576,7 +1560,7 @@ impl Acsi {
 
     // ---- logs -----------------------------------------------------------------------
 
-    fn read_journal(&mut self, request: &crate::proto::mms::ReadJournal<'_>) -> Answer {
+    fn read_journal(&self, assoc: AssocId, request: &crate::proto::mms::ReadJournal<'_>) -> Answer {
         use crate::proto::mms::journal::{RangeStart, RangeStop};
         let Some(ObjectName::DomainSpecific { domain, item }) = request.name else { return Answer::NOT_FOUND };
         let reference = alloc::format!("{domain}/{item}");
@@ -1608,7 +1592,19 @@ impl Acsi {
             }
         };
         match page {
-            Ok(super::LogPage { entries, more }) => Answer::Journal { entries, more },
+            Ok(super::LogPage { mut entries, mut more }) => {
+                // What an entry takes depends on its values, so the page is measured. One that
+                // does not fit is halved: the client asks for the rest.
+                let max_pdu = self.max_pdu(assoc);
+                loop {
+                    let fits = Answer::Journal { entries: entries.clone(), more }.encode(i64::from(u32::MAX)).is_ok_and(|pdu| pdu.len() <= max_pdu);
+                    if fits || entries.len() < 2 {
+                        return Answer::Journal { entries, more };
+                    }
+                    entries.truncate(entries.len() / 2);
+                    more = true;
+                }
+            }
             Err(super::LogError::UnknownLog) => Answer::NOT_FOUND,
             // The store could not answer: `resource`, `mass-storage-unavailable` (ISO 9506-2).
             Err(_) => Answer::Error { class: error_class::RESOURCE, code: 3 },

@@ -204,7 +204,11 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["network", "rm", &self.0]).output();
+        // A network left behind takes a subnet from Docker's pool, which some thirty of them empty.
+        let left = Command::new("docker").args(["network", "rm", &self.0]).output();
+        if !left.is_ok_and(|o| o.status.success()) {
+            eprintln!("docker network rm {} failed: remove it by hand", self.0);
+        }
     }
 }
 
@@ -241,4 +245,19 @@ pub fn ied_container(net: &Network, files: &[(&str, &str)]) -> Container<Generic
     assert_eq!(code, 0, "building ied for Linux failed:\n{out}");
     eprintln!("ied built for Linux in {:.1}s", started.elapsed().as_secs_f32());
     c
+}
+
+/// Where [`ied_container`] puts the binary.
+pub const IED: &str = "/target/debug/ied";
+
+/// Run `listener` in one container and, once it is listening, `talker` in the other; returns the
+/// listener's standard output.
+pub fn listen_while(listen_in: &Container<GenericImage>, listener: &str, talk_in: &Container<GenericImage>, talker: &str) -> (String, String) {
+    std::thread::scope(|s| {
+        let heard = s.spawn(|| sh(listen_in, listener));
+        std::thread::sleep(Duration::from_millis(1500));
+        let (said, err, _) = sh(talk_in, talker);
+        let (out, lerr, _) = heard.join().unwrap();
+        (format!("{out}{lerr}"), format!("{said}{err}"))
+    })
 }

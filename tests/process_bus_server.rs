@@ -12,19 +12,30 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use iec61850_kit::client::Client;
+use iec61850_kit::common::Validity;
 use iec61850_kit::common::{Limits, MacAddr};
 use iec61850_kit::proto::data::Value;
 use iec61850_kit::proto::ethernet::{ETHERTYPE_GOOSE, ETHERTYPE_SV, Frame};
 use iec61850_kit::proto::goose::GoosePduView;
 use iec61850_kit::proto::sv::SavPduView;
 use iec61850_kit::server::{Ied, Server, ServerHandle};
-use iec61850_kit::{Error, Fc};
+use iec61850_kit::{Error, Fc, Quality};
 
 const FIXTURE: &str = include_str!("fixtures/process_bus.icd");
 const SOURCE: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x61]);
 
+/// The fixture with a sampled-value data set that names each `AmpSv` as a whole, as 9-2LE files do.
+fn whole_objects(xml: &str) -> String {
+    let xml = xml.replace(r#"doName="AmpSv" daName="instMag.i" fc="MX""#, r#"doName="AmpSv" fc="MX""#);
+    xml.lines().filter(|l| !l.contains(r#"doName="AmpSv" daName="q""#)).collect::<Vec<_>>().join("\n")
+}
+
 fn serve() -> (String, ServerHandle, Receiver<(Instant, Vec<u8>)>) {
-    let mut server = Server::bind("127.0.0.1:0", Ied::from_scl(FIXTURE, Some("IED1")).unwrap()).unwrap();
+    serve_file(FIXTURE)
+}
+
+fn serve_file(xml: &str) -> (String, ServerHandle, Receiver<(Instant, Vec<u8>)>) {
+    let mut server = Server::bind("127.0.0.1:0", Ied::from_scl(xml, Some("IED1")).unwrap()).unwrap();
     server.set_source_mac(SOURCE);
     let (tx, rx) = channel();
     server
@@ -110,7 +121,12 @@ fn enabling_a_goose_control_block_publishes_its_data_set_and_disabling_stops_it(
 /// after a change.
 #[test]
 fn enabling_a_sampled_value_control_block_publishes_the_models_values_every_sample() {
-    let (addr, handle, rx) = serve();
+    publishes_the_models_values(FIXTURE);
+    publishes_the_models_values(&whole_objects(FIXTURE));
+}
+
+fn publishes_the_models_values(xml: &str) {
+    let (addr, handle, rx) = serve_file(xml);
     let mut c = Client::connect(&addr).unwrap();
     handle.txn().set("IED1MU/TCTR1$MX$AmpSv$instMag$i", Value::Integer(1234)).commit();
     c.write("IED1MU/LLN0$MS$msvcb01$SvEna", Fc::MS, &Value::Boolean(true)).unwrap();
@@ -142,6 +158,13 @@ fn enabling_a_sampled_value_control_block_publishes_the_models_values_every_samp
     std::thread::sleep(Duration::from_millis(20));
     let later = collect(&rx, Duration::from_millis(50));
     assert_eq!(&sample(&later.last().unwrap().1)[0..4], &(-7i32).to_be_bytes(), "sample-and-hold of the new value");
+
+    // The quality word is numbered from the other end than the bit string in the model.
+    let bad = Quality { validity: Validity::Invalid, test: true, ..Quality::GOOD };
+    handle.txn().set("IED1MU/TCTR1$MX$AmpSv$q", Value::BitString { unused: 3, bytes: bad.to_bits_msb().to_be_bytes()[..2].to_vec() }).commit();
+    std::thread::sleep(Duration::from_millis(20));
+    let later = collect(&rx, Duration::from_millis(50));
+    assert_eq!(&sample(&later.last().unwrap().1)[4..8], &0x0000_0802u32.to_be_bytes());
 
     c.write("IED1MU/LLN0$MS$msvcb01$SvEna", Fc::MS, &Value::Boolean(false)).unwrap();
     let _ = collect(&rx, Duration::from_millis(50));
@@ -299,4 +322,31 @@ fn sampled_values_keep_their_rate_while_commits_wait_on_a_slow_log() {
         last = Some(cnt);
     }
     c.release().unwrap();
+}
+
+/// `OptFlds` says what the stream carries, so a client that reads the block and one that reads
+/// the frames agree.
+#[test]
+fn a_sampled_value_block_states_the_optional_fields_it_sends() {
+    for (opts, flags) in [("", 0x00), (r#"<SmvOpts sampleRate="true"/>"#, 0x20), (r#"<SmvOpts sampleRate="1" dataSet="1" refreshTime="1"/>"#, 0x30)] {
+        let xml =
+            FIXTURE.replace(r#"smpMod="SmpPerPeriod" multicast="true"/>"#, &format!(r#"smpMod="SmpPerPeriod" multicast="true">{opts}</SampledValueControl>"#));
+        assert_ne!(xml, FIXTURE);
+        let ied = Ied::from_scl(&xml, Some("IED1")).unwrap();
+        assert_eq!(ied.value("IED1MU/LLN0$MS$msvcb01$OptFlds"), Some(&Value::BitString { unused: 3, bytes: vec![flags] }), "{opts}");
+    }
+}
+
+/// 9-2LE files name the data object — `doName="Amp" fc="MX"` — and mean its value and quality.
+/// That is the same stream as one member for each, octet for octet.
+#[test]
+fn a_data_set_of_whole_data_objects_is_the_same_stream() {
+    let whole = whole_objects(FIXTURE);
+    let frames = [FIXTURE, whole.as_str()].map(|xml| {
+        let ied = Ied::from_scl(xml, Some("IED1")).unwrap();
+        let layout = ied.model.sv_stream_config("IED1MU/LLN0.msvcb01", 50).unwrap().layout.unwrap();
+        let names: Vec<String> = layout.channels().iter().map(|c| c.name.clone()).collect();
+        (names, ied.model.sv_publisher_config("IED1MU/LLN0.msvcb01", SOURCE, 50).unwrap().profile.sample_len)
+    });
+    assert_eq!(frames[0], frames[1]);
 }

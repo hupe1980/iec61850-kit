@@ -231,11 +231,11 @@ fn exercise(addr: &str, handle: &ServerHandle) {
     c.logical_device_directory("IED1LD0").expect("ld directory");
     c.data_set_directory("IED1LD0").expect("data set directory");
     c.log_directory("IED1LD0").expect("log directory");
-    c.data_set_members("IED1LD0", "LLN0$dsTrip").expect("data set members");
+    c.data_set_members("IED1LD0/LLN0$dsTrip").expect("data set members");
 
     c.read("IED1LD0/LLN0.Mod.stVal", Fc::ST).expect("read");
     c.read_many(&[("IED1LD0/LLN0.Mod.stVal", Fc::ST), ("IED1LD0/MMXU1.TotW.mag.f", Fc::MX)]).expect("read many");
-    c.read_data_set("IED1LD0", "LLN0$dsTrip").expect("read data set");
+    c.read_data_set("IED1LD0/LLN0$dsTrip").expect("read data set");
     c.variable_type("IED1LD0/CSWI1.Pos.Oper", Fc::CO).expect("variable type");
 
     // A write the model allows: a configuration attribute, not a status one.

@@ -31,13 +31,13 @@
     <LNodeType id="LLN0_T" lnClass="LLN0"><DO name="Mod" type="INC_T"/></LNodeType>
     <LNodeType id="PTRC_T" lnClass="PTRC"><DO name="Tr" type="ACT_T"/></LNodeType>
     <DOType id="INC_T" cdc="INC">
-      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="ACT_T" cdc="ACT">
-      <DA name="general" fc="ST" bType="BOOLEAN"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <EnumType id="Mod_E"><EnumVal ord="1">on</EnumVal></EnumType>

@@ -5,7 +5,7 @@
 
 mod common;
 
-use iec61850_kit::common::{Instant, Limits};
+use iec61850_kit::common::{Instant, Limits, Validity};
 use iec61850_kit::proto::ethernet::{ETHERTYPE_SV, Frame, FrameHeader, MacAddr};
 use iec61850_kit::proto::sv::le::PhsMeas1;
 use iec61850_kit::proto::sv::{
@@ -163,4 +163,47 @@ fn the_publisher_reproduces_the_captured_stream() {
         publisher.publish(Instant(n as u64), &[asdu.sample]).unwrap();
         assert_eq!(publisher.poll_transmit().unwrap(), &wire[..], "frame {n} differs from the captured one");
     }
+}
+
+#[test]
+fn a_quality_word_on_the_wire_is_read_from_its_least_significant_bit() {
+    let decode = |word: u32| {
+        let mut block = [0u8; 64];
+        block[4..8].copy_from_slice(&word.to_be_bytes());
+        PhsMeas1::decode(&block).unwrap().current_quality[0]
+    };
+    let layout = SampleLayout::new([("i".to_string(), ChannelType::Int(4)), ("q".to_string(), ChannelType::Quality)]);
+    // 1 is what implementations with the validity bits swapped send for "invalid"; it is
+    // reserved, and a reserved validity must never read as good.
+    for (word, validity, failure, test) in [
+        (0x0000_0001, Validity::Invalid, false, false),
+        (0x0000_0002, Validity::Invalid, false, false),
+        (0x0000_0003, Validity::Questionable, false, false),
+        (0x0000_0040, Validity::Good, true, false),
+        (0x0000_0802, Validity::Invalid, false, true),
+    ] {
+        let q = decode(word);
+        assert_eq!((q.validity, q.failure, q.test), (validity, failure, test), "{word:#010x}");
+        assert!(!q.is_good(), "{word:#010x}");
+        let mut block = [0u8; 8];
+        block[4..].copy_from_slice(&word.to_be_bytes());
+        assert_eq!(layout.value(&block, 1), Some(ChannelValue::Quality(q)), "the engineered layout agrees with 9-2LE");
+    }
+}
+
+#[test]
+fn the_captured_neutral_channels_are_marked_derived() {
+    // The merging unit computes a neutral it does not measure, and says so.
+    let Some(path) = common::reference("pcap/sv-9-2LE-normal-traffic.cap") else { return };
+    let frames = common::read_pcap(&path);
+    let mut derived = 0;
+    for (_, f) in &frames {
+        let fr = Frame::parse(f).unwrap();
+        let pdu = SavPduView::parse(fr.apdu, &Limits::DEFAULT).unwrap();
+        let a = pdu.asdus().next().unwrap().unwrap();
+        let s = PhsMeas1::decode(a.sample).unwrap();
+        assert_eq!(s.encode(), a.sample, "nothing of the block is lost");
+        derived += s.current_quality.iter().chain(&s.voltage_quality).filter(|q| q.derived).count();
+    }
+    assert!(derived > 0);
 }

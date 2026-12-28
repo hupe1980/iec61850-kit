@@ -143,10 +143,7 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
     /// Turn logging on or off (`SetLCBValues` for `LogEna`).
     pub fn set_log_enabled(&mut self, reference: &str, fc: Fc, on: bool) -> Result<()> {
         let base = lcb_base(reference, fc)?;
-        match self.write_many(&[(alloc::format!("{base}$LogEna"), Value::Boolean(on))])?.into_iter().next() {
-            Some(r) => r,
-            None => Err(Error::InvalidValue("empty Write response")),
-        }
+        self.write_named(&[(alloc::format!("{base}$LogEna"), Value::Boolean(on))])
     }
 
     /// `QueryLogByTime`: every entry between two moments.

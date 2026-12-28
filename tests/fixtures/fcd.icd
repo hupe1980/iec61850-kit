@@ -60,26 +60,26 @@
       <DO name="A10" type="WYE_T"/><DO name="A11" type="WYE_T"/><DO name="A12" type="WYE_T"/>
     </LNodeType>
     <DOType id="INC_T" cdc="INC">
-      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="ACT_T" cdc="ACT">
-      <DA name="general" fc="ST" bType="BOOLEAN"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="DPS_T" cdc="DPS">
-      <DA name="stVal" fc="ST" bType="Dbpos"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Dbpos" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <!-- Eight attributes per member, so twelve members are well past a 600-octet PDU. -->
     <DOType id="WYE_T" cdc="WYE">
-      <DA name="phsA" fc="MX" bType="Struct" type="CMV_T"/>
-      <DA name="phsB" fc="MX" bType="Struct" type="CMV_T"/>
-      <DA name="phsC" fc="MX" bType="Struct" type="CMV_T"/>
-      <DA name="q" fc="MX" bType="Quality"/>
+      <DA name="phsA" fc="MX" bType="Struct" type="CMV_T" dchg="true"/>
+      <DA name="phsB" fc="MX" bType="Struct" type="CMV_T" dchg="true"/>
+      <DA name="phsC" fc="MX" bType="Struct" type="CMV_T" dchg="true"/>
+      <DA name="q" fc="MX" bType="Quality" qchg="true"/>
       <DA name="t" fc="MX" bType="Timestamp"/>
     </DOType>
     <DAType id="CMV_T">

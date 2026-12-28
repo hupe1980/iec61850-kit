@@ -21,6 +21,8 @@ pub const ETHERTYPE_GSE_MGMT: u16 = 0x88B9;
 pub const ETHERTYPE_SV: u16 = 0x88BA;
 /// `EtherType` of an 802.1Q VLAN tag.
 pub const ETHERTYPE_VLAN: u16 = 0x8100;
+/// 802.1ad service (outer) VLAN tag.
+pub const ETHERTYPE_QINQ: u16 = 0x88A8;
 /// The simulation bit in `Reserved1` (IEC 61850-8-1 Ed2).
 pub const RESERVED1_SIMULATION: u16 = 0x8000;
 
@@ -55,7 +57,7 @@ pub struct Frame<'a> {
     pub dst: MacAddr,
     /// Source MAC.
     pub src: MacAddr,
-    /// VLAN tag if the frame was tagged.
+    /// The innermost VLAN tag, if the frame was tagged.
     pub vlan: Option<VlanTag>,
     /// 0x88B8 (GOOSE) or 0x88BA (SV).
     pub ethertype: u16,
@@ -73,8 +75,26 @@ pub struct Frame<'a> {
     pub apdu_offset: usize,
 }
 
+/// The innermost VLAN tag, the `EtherType` behind the tags and its offset.
+///
+/// One tag is what IEC 61850-8-1 and 9-2 write. Two is the same frame inside a provider or
+/// station-wide outer tag, which a mirror port shows and the kernel filter admits.
+fn tags(frame: &[u8]) -> Option<(Option<VlanTag>, u16, usize)> {
+    let be16 = |at: usize| Some(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]));
+    let (mut pos, mut vlan, mut ethertype) = (12, None, be16(12)?);
+    for _ in 0..2 {
+        if ethertype != ETHERTYPE_VLAN && ethertype != ETHERTYPE_QINQ {
+            break;
+        }
+        vlan = Some(VlanTag::from_tci(be16(pos + 2)?));
+        pos += 4;
+        ethertype = be16(pos)?;
+    }
+    Some((vlan, ethertype, pos))
+}
+
 impl<'a> Frame<'a> {
-    /// Parse an Ethernet frame. Fails unless the `EtherType` (after an optional VLAN tag) is
+    /// Parse an Ethernet frame. Fails unless the `EtherType` (after up to two VLAN tags) is
     /// GOOSE or SV and the `Length` field is consistent with the frame.
     pub fn parse(frame: &'a [u8]) -> Result<Frame<'a>> {
         let err = |off| Error::decode(DecodeReason::NotProcessBusFrame, off);
@@ -85,16 +105,7 @@ impl<'a> Frame<'a> {
         let mut src = [0u8; 6];
         dst.copy_from_slice(&frame[0..6]);
         src.copy_from_slice(&frame[6..12]);
-        let mut pos = 12;
-        let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-        let mut vlan = None;
-        if ethertype == ETHERTYPE_VLAN {
-            let tci = frame.get(14..16).ok_or(err(14))?;
-            vlan = Some(VlanTag::from_tci(u16::from_be_bytes([tci[0], tci[1]])));
-            let et = frame.get(16..18).ok_or(err(16))?;
-            ethertype = u16::from_be_bytes([et[0], et[1]]);
-            pos = 16;
-        }
+        let (vlan, ethertype, mut pos) = tags(frame).ok_or(err(12))?;
         if ethertype != ETHERTYPE_GOOSE && ethertype != ETHERTYPE_SV && ethertype != ETHERTYPE_GSE_MGMT {
             return Err(err(pos));
         }
@@ -130,7 +141,7 @@ impl<'a> Frame<'a> {
 pub struct FrameAddress {
     /// Destination MAC.
     pub dst: MacAddr,
-    /// `EtherType` after an optional VLAN tag.
+    /// `EtherType` behind the VLAN tags.
     pub ethertype: u16,
     /// APPID.
     pub appid: u16,
@@ -142,12 +153,7 @@ impl FrameAddress {
     pub fn peek(frame: &[u8]) -> Option<FrameAddress> {
         let mut dst = [0u8; 6];
         dst.copy_from_slice(frame.get(0..6)?);
-        let mut pos = 12;
-        let mut ethertype = u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]);
-        if ethertype == ETHERTYPE_VLAN {
-            ethertype = u16::from_be_bytes([*frame.get(16)?, *frame.get(17)?]);
-            pos = 16;
-        }
+        let (_, ethertype, pos) = tags(frame)?;
         if ethertype != ETHERTYPE_GOOSE && ethertype != ETHERTYPE_SV && ethertype != ETHERTYPE_GSE_MGMT {
             return None;
         }
@@ -284,5 +290,30 @@ mod tests {
         assert!(m.is_sv_multicast());
         assert_eq!(alloc::format!("{m}"), "01-0C-CD-04-01-FF");
         assert!(MacAddr::parse("01-0c-cd").is_err());
+    }
+
+    #[test]
+    fn a_double_tagged_frame_parses_as_the_kernel_filter_admits_it() {
+        let h = FrameHeader {
+            dst: MacAddr::GOOSE_BASE,
+            src: MacAddr([2, 0, 0, 0, 0, 1]),
+            vlan: Some(VlanTag { priority: 4, dei: false, id: 1 }),
+            ethertype: ETHERTYPE_GOOSE,
+            appid: 3,
+            reserved1: 0,
+            reserved2: 0,
+        };
+        let single = h.to_frame(&[0x61, 0x02, 0x80, 0x00]).unwrap();
+        for outer in [0x88A8u16, 0x8100] {
+            let mut f = single.clone();
+            let outer = outer.to_be_bytes();
+            f.splice(12..12, [outer[0], outer[1], 0x00, 0x05]);
+            let p = Frame::parse(&f).unwrap();
+            assert_eq!((p.vlan, p.appid, p.apdu), (h.vlan, 3, &[0x61, 0x02, 0x80, 0x00][..]));
+            assert_eq!(FrameAddress::peek(&f).map(|a| a.appid), Some(3));
+            f.splice(12..12, [outer[0], outer[1], 0x00, 0x06]);
+            assert!(Frame::parse(&f).is_err(), "three tags are not a process-bus frame");
+            assert_eq!(FrameAddress::peek(&f), None);
+        }
     }
 }

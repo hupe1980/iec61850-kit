@@ -77,7 +77,7 @@ pub mod le {
             for i in 0..8 {
                 let o = i * 8;
                 let v = i32::from_be_bytes([sample[o], sample[o + 1], sample[o + 2], sample[o + 3]]);
-                let q = Quality::from_bits_msb(u32::from_be_bytes([sample[o + 4], sample[o + 5], sample[o + 6], sample[o + 7]]));
+                let q = Quality::from_sv_word(u32::from_be_bytes([sample[o + 4], sample[o + 5], sample[o + 6], sample[o + 7]]));
                 if i < 4 {
                     currents[i] = v;
                     cq[i] = q;
@@ -96,7 +96,7 @@ pub mod le {
                 let (v, q) = if i < 4 { (self.currents[i], self.current_quality[i]) } else { (self.voltages[i - 4], self.voltage_quality[i - 4]) };
                 let o = i * 8;
                 out[o..o + 4].copy_from_slice(&v.to_be_bytes());
-                out[o + 4..o + 8].copy_from_slice(&q.to_bits_msb().to_be_bytes());
+                out[o + 4..o + 8].copy_from_slice(&q.to_sv_word().to_be_bytes());
             }
             out
         }

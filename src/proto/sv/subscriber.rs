@@ -125,6 +125,14 @@ pub struct StreamState {
     pub gaps: u64,
     /// Samples missing across all gaps.
     pub samples_lost: u64,
+    /// ASDUs dropped because they repeated the last `smpCnt` — a frame a redundant network
+    /// delivered twice, a replay, or a merging unit whose counter stands still.
+    pub duplicates: u64,
+    /// ASDUs dropped because they arrived after a newer one, by up to 4 ms of samples.
+    pub out_of_order: u64,
+    /// ASDUs whose `smpCnt` was at or above the configured samples per second. They are
+    /// delivered: the samples are good and the configuration is wrong.
+    pub rate_mismatches: u64,
     /// ASDUs dropped because `confRev` did not match.
     pub conf_rev_dropped: u64,
     /// ASDUs dropped by the simulation policy.
@@ -152,6 +160,17 @@ pub enum SubscriberEvent {
         received: u16,
         /// Samples lost, modulo the wrap.
         lost: u32,
+    },
+    /// `smpCnt` went past the configured samples per second, so the stream runs faster than it
+    /// was configured. Emitted once, and again only after the counter has wrapped where the
+    /// configuration says it does.
+    SampleRateMismatch {
+        /// Stream index.
+        stream: usize,
+        /// The configured samples per second.
+        configured: u32,
+        /// The `smpCnt` that arrived.
+        received: u16,
     },
     /// `smpSynch` changed — the merging unit gained or lost its time reference.
     SyncChanged {
@@ -268,6 +287,44 @@ struct Stream {
     conf_rev_reported: bool,
     simulation_reported: bool,
     layout_reported: bool,
+    rate_reported: bool,
+}
+
+/// How one `smpCnt` follows the last accepted one.
+enum Continuity {
+    Next,
+    Duplicate,
+    Late,
+    Gap { expected: u16, lost: u32 },
+}
+
+impl Stream {
+    /// Judge `cnt` against the last accepted count, modulo the configured wrap.
+    fn continuity(&self, cnt: u16) -> Continuity {
+        let Some(last) = self.state.last_smp_cnt else { return Continuity::Next };
+        let wrap = self.cfg.wrap();
+        let expected = ((u32::from(last) + 1) % wrap) as u16;
+        // A count at or above the configured wrap says the configuration is wrong; where the
+        // counter really wraps is then unknown, and so is what would be missing.
+        let beyond = |c: u16| u32::from(c) >= wrap;
+        if cnt == expected {
+            return Continuity::Next;
+        }
+        // Once a stream has gone quiet nothing it sends is a late copy: it may have restarted.
+        if cnt == last && !self.state.stale {
+            return Continuity::Duplicate;
+        }
+        if beyond(last) || beyond(cnt) {
+            return Continuity::Next;
+        }
+        // Redundant paths differ by a few milliseconds at most; anything further back is a
+        // merging unit that moved its counter, and is counted as the discontinuity it is.
+        let behind = (u32::from(last) + wrap - u32::from(cnt)) % wrap;
+        if behind <= wrap / 250 && !self.state.stale {
+            return Continuity::Late;
+        }
+        Continuity::Gap { expected, lost: (u32::from(cnt) + wrap - u32::from(expected)) % wrap }
+    }
 }
 
 impl Subscriber {
@@ -284,6 +341,7 @@ impl Subscriber {
                     conf_rev_reported: false,
                     simulation_reported: false,
                     layout_reported: false,
+                    rate_reported: false,
                 })
                 .collect(),
             limits: Limits::DEFAULT,
@@ -384,7 +442,7 @@ impl Subscriber {
                 continue;
             };
             matched = true;
-            if !self.simulation_policy_admits(i, simulated) || !self.accept(i, now, &asdu) {
+            if !self.simulation_policy_admits(i, simulated) || !self.accept(i, now, &asdu, simulated) {
                 continue;
             }
             if counted != Some(i) {
@@ -448,16 +506,7 @@ impl Subscriber {
                 }
                 false
             }
-            (SimulationMode::Preferred, true) => {
-                if !s.state.simulation_active {
-                    s.state.simulation_active = true;
-                    // The simulated stream takes over; the real stream's counter must not
-                    // make the first simulated sample look like a gap.
-                    s.state.last_smp_cnt = None;
-                    events.push(SubscriberEvent::SimulationTakeover { stream: i });
-                }
-                true
-            }
+            (SimulationMode::Preferred, true) => true,
             (SimulationMode::Preferred, false) => {
                 if s.state.simulation_active {
                     s.state.simulation_dropped = s.state.simulation_dropped.saturating_add(1);
@@ -469,7 +518,7 @@ impl Subscriber {
     }
 
     /// Update stream `i` from `asdu`. Returns false when the ASDU must be dropped.
-    fn accept(&mut self, i: usize, now: Instant, asdu: &AsduView<'_>) -> bool {
+    fn accept(&mut self, i: usize, now: Instant, asdu: &AsduView<'_>, simulated: bool) -> bool {
         // Borrow the stream and the event queue as disjoint fields so state can be updated
         // and events queued in one pass.
         let Subscriber { streams, events, .. } = self;
@@ -501,14 +550,40 @@ impl Subscriber {
             s.layout_reported = false;
         }
 
-        if let Some(last) = s.state.last_smp_cnt {
-            let wrap = s.cfg.wrap();
-            let expected = ((u32::from(last) + 1) % wrap) as u16;
-            if asdu.smp_cnt != expected {
-                let lost = (u32::from(asdu.smp_cnt) + wrap - u32::from(expected)) % wrap;
+        // The first simulated ASDU takes the stream over, now that it has passed every check. The
+        // real stream's counter must not make it look like a gap.
+        if simulated && !s.state.simulation_active {
+            s.state.simulation_active = true;
+            s.state.last_smp_cnt = None;
+            events.push(SubscriberEvent::SimulationTakeover { stream: i });
+        }
+
+        let wrap = s.cfg.wrap();
+        match s.continuity(asdu.smp_cnt) {
+            Continuity::Next => {
+                if asdu.smp_cnt == 0 && s.state.last_smp_cnt.is_some_and(|last| u32::from(last) + 1 == wrap) {
+                    s.rate_reported = false;
+                }
+            }
+            Continuity::Duplicate => {
+                s.state.duplicates = s.state.duplicates.saturating_add(1);
+                return false;
+            }
+            Continuity::Late => {
+                s.state.out_of_order = s.state.out_of_order.saturating_add(1);
+                return false;
+            }
+            Continuity::Gap { expected, lost } => {
                 s.state.gaps = s.state.gaps.saturating_add(1);
                 s.state.samples_lost = s.state.samples_lost.saturating_add(u64::from(lost));
                 events.push(SubscriberEvent::Gap { stream: i, expected, received: asdu.smp_cnt, lost });
+            }
+        }
+        if u32::from(asdu.smp_cnt) >= wrap {
+            s.state.rate_mismatches = s.state.rate_mismatches.saturating_add(1);
+            if !s.rate_reported {
+                s.rate_reported = true;
+                events.push(SubscriberEvent::SampleRateMismatch { stream: i, configured: s.cfg.samples_per_second, received: asdu.smp_cnt });
             }
         }
         s.state.conf_rev = Some(asdu.conf_rev);
@@ -778,5 +853,50 @@ mod tests {
         assert_eq!(n, 4);
         assert!(s.events_dropped() > 90);
         assert_eq!(s.state(0).unwrap().gaps, 99, "dropping events must not lose counters");
+    }
+
+    /// Feed `counts` and return the ones delivered.
+    fn deliver(s: &mut Subscriber, counts: impl IntoIterator<Item = u16>) -> Vec<u16> {
+        let mut got = Vec::new();
+        for c in counts {
+            s.on_frame(Instant::ZERO, &frame(c, SmpSynch::Global), |smp| got.push(smp.asdu.smp_cnt));
+        }
+        got
+    }
+
+    #[test]
+    fn a_repeated_or_late_sample_is_neither_loss_nor_delivered() {
+        let mut s = sub();
+        assert_eq!(deliver(&mut s, [10, 11, 11, 12, 14, 13, 15]), [10, 11, 12, 14, 15]);
+        let st = s.state(0).unwrap();
+        assert_eq!((st.gaps, st.samples_lost), (1, 1), "only 13 was missing when 14 arrived");
+        // Across the wrap, too.
+        let mut s = sub();
+        assert_eq!(deliver(&mut s, [3999, 0, 3999, 0, 1]), [3999, 0, 1]);
+        assert_eq!(s.state(0).unwrap().gaps, 0);
+    }
+
+    #[test]
+    fn a_stream_faster_than_configured_is_one_event_and_not_a_flood() {
+        let mut s = sub();
+        let counts: Vec<u16> = (3990..4800).chain(0..4800).chain(0..10).collect();
+        assert_eq!(deliver(&mut s, counts.iter().copied()), counts, "the samples are good; the configured rate is not");
+        assert_eq!(s.state(0).unwrap().gaps, 0);
+        let mut events = 0;
+        while s.poll_event().is_some() {
+            events += 1;
+        }
+        assert_eq!(events, 2, "the first smpSynch and the rate");
+    }
+
+    #[test]
+    fn a_rejected_simulated_asdu_does_not_take_over() {
+        let mut s = Subscriber::new(vec![StreamConfig::new(key()).with_conf_rev(1).with_simulation(SimulationMode::Preferred)]);
+        let mut bad = asdu("MU01", 0, SmpSynch::Global);
+        bad.conf_rev = 9;
+        assert_eq!(deliver(&mut s, [100]), [100]);
+        s.on_frame(Instant::ZERO, &frame_of(vec![bad], true), |_| unreachable!("dropped"));
+        assert!(!s.state(0).unwrap().simulation_active);
+        assert_eq!(deliver(&mut s, [101]), [101]);
     }
 }

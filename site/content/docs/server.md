@@ -1,7 +1,10 @@
 +++
-title = "Server"
-description = "Serve an IEC 61850 or IEC 61400-25 wind farm model from an SCL file in Rust: MMS reads and writes, reports, all four control models, setting groups, files, logs and GOOSE/SV publishing, with no generated code."
+title = "IEC 61850 server in Rust"
+description = "Serve an IED or an IEC 61400-25 wind farm from an SCL file in Rust: reports, controls, setting groups, files, logs, GOOSE and Sampled Values."
 weight = 47
+
+[extra]
+nav_title = "Server"
 +++
 
 An IEC 61850 server is a model plus a socket, and the model is the engineering file:
@@ -23,6 +26,23 @@ IED1 on 127.0.0.1:102 — Edition 2.1 — logical device(s) IED1LD0
 serving; ^C to stop
 ```
 
+`run` goes on when a connection fails while it is being accepted, or when the system is out of
+descriptors or threads for the moment.
+
+## Slow, silent and vanished clients
+
+`ServerConfig` bounds what one client can hold:
+
+| Field | Default | Effect |
+|---|---|---|
+| `max_associations` | 16 | a further connection is closed at once |
+| `write_timeout` | 10 s | the association of a client that leaves the server's data unread this long is closed |
+| `keepalive` | 20 s | after this much silence TCP probes the peer, then every quarter of it; one that never answers is dropped |
+| `outbound_queue` | 256 | unbuffered reports and command terminations waiting for one client; when it is full the association is closed |
+
+An answer that does not fit the PDU size the client negotiated is a `resource` service error.
+Name lists, file chunks, directories and log pages are cut to fit it.
+
 ## Serve an established TLS connection
 
 Build one listener-free server with `Server::new(ied, &config)`. Share it across connection
@@ -31,18 +51,20 @@ worker, finish the TLS handshake under your application's certificate policy, th
 one connection on the calling thread:
 
 ```rust
-use std::{io::Write, time::Duration};
+use std::io::Write;
 
 // tls is an established rustls::StreamOwned<ServerConnection, TcpStream>.
 let peer = tls.sock.peer_addr()?.ip();
-tls.sock.set_write_timeout(Some(Duration::from_secs(5)))?;
-server.serve_stream(&mut tls, peer, |stream, interval|
-    stream.sock.set_read_timeout(Some(interval)))?;
+server.serve_stream(&mut tls, peer, |stream, timeouts| {
+    stream.sock.set_read_timeout(Some(timeouts.read))?;
+    stream.sock.set_write_timeout(Some(timeouts.write))
+})?;
 tls.conn.send_close_notify();
 tls.flush()?;
 ```
 
-The read interval lets the server deliver queued reports while the peer is idle. Supply
+The read timeout lets the session deliver reports while the peer is idle, and the write timeout
+ends it when the peer stops reading. TCP keepalive on this stream is yours to set. Supply
 the peer IP from trusted transport metadata for the report control block's owner. TLS
 peer authentication and MMS association authentication have separate configuration.
 A full server returns `Error::LimitExceeded` before reading the stream. Bound the number
@@ -114,7 +136,9 @@ IEC 61850-7-2 §5.7 decides which functional constraints a client may write:
 |---|---|
 | `SP` `SV` `CF` `DC` `SE` `BL`, and the control blocks `RP` `BR` `LG` `GO` `GS` `MS` `US` | `ST` `MX` `SG` `SR` `OR` `EX` `CO` `XX` |
 
-`CO` goes through the control state machine, not through writes.
+`CO` goes through the control state machine, not through writes. A structure is written whole
+where its functional constraint allows it, a setting under `SE` included. A control block is
+written one attribute at a time; a write of a whole block is refused.
 
 Inside a control block the rule is per attribute: `RptEna`, `DatSet`, `OptFlds`, `BufTm`,
 `TrgOps`, `IntgPd`, `GI`, `PurgeBuf` and `EntryID` are writable; `SqNum`, `ConfRev`,
@@ -134,25 +158,41 @@ let updates = server.handle();
 let mut txn = updates.txn();
 txn.set("IED1LD0/PTRC1$ST$Tr$general", Value::Boolean(true));
 txn.set("IED1LD0/PTRC1$ST$Tr$q", Value::quality(Quality::GOOD));
-txn.commit();                       // → reports, log entries, in that order
+txn.commit();                       // → log entries and reports, all from one state
 ```
 
-At `commit` the report engine evaluates triggers and the log writes its entry. A structure is
+At `commit` the log writes its entries and the report engine evaluates triggers. A structure is
 written whole, `txn.set("…$MX$TotW$mag", Value::analogue(1234.5))`, or not at all. A value of
 the wrong type, from a client or the application, is refused with `type-inconsistent`.
+
+**The file declares what is an event.** A write raises a trigger only where the attribute's `DA`
+says so: `dchg` and `qchg` when the value changed, `dupd` at every write. An attribute with none
+of them, as a timestamp usually is, never causes a report or a log entry on its own:
+
+```xml
+<DA name="stVal" fc="ST" bType="Dbpos" dchg="true"/>
+<DA name="q" fc="ST" bType="Quality" qchg="true"/>
+<DA name="t" fc="ST" bType="Timestamp"/>
+```
+
+GOOSE does not look at them: a changed member of its data set is published.
 
 ## Reporting
 
 | Rule | Detail |
 |---|---|
 | A block belongs to one client | `RptEna` is the reservation; a second client is refused. An indexed block with `RptEnabled max="3"` is three blocks. |
-| No reconfiguration while enabled | Every setting but `RptEna`, `GI` and `PurgeBuf` is refused. |
-| `BufTm` gathers | Changes inside the window go into one report. |
-| Buffered blocks replay | Entries go into a bounded ring that is read, not drained; enabling resumes after the client's `EntryID`, and an aged-out resume point is signalled with `BufOvfl`. |
-| `GI` and `PurgeBuf` need the block enabled by this association | |
-| A closed association releases what it held | `RptEna`, `GI`, `PurgeBuf` and `Resv` are reset in the model; `Owner` is recomputed, since a `ResvTms` reservation outlives the association. |
-| `SqNum` and `ConfRev` | `SqNum` is zeroed on enable; `ConfRev` moves when `DatSet` does. A `DatSet` naming an unknown data set is refused. |
-| `ResvTms` is a duration | The reservation outlives its association by that many seconds. |
+| No reconfiguration while enabled | Every setting but `RptEna`, `GI`, `PurgeBuf` and the reservation is refused. |
+| `BufTm` gathers | Changes of different members inside the window go into one report. A second change of the same member closes the window early, so a pulse is two reports; a measured value (`MX`) is replaced by the newer one instead. |
+| Buffered blocks replay | Entries go into a ring of 64. Enabling continues after the last entry delivered, or after the `EntryID` the client writes first; zero starts at the oldest. |
+| `BufOvfl` | Set on the next report, once, when an entry nobody had received was dropped, or when the `EntryID` written is unknown. |
+| What purges a buffer | `PurgeBuf`, and a changed `DatSet`, `RptID`, `BufTm`, `TrgOps` or `IntgPd`: the entries were made under the old settings. |
+| `GI` | Needs the block enabled by this association and `TrgOps.gi`; without the trigger it is accepted and nothing is sent. The answer follows what was buffered before it. |
+| `ResvTms` is a duration | 0 to 32767 seconds the reservation outlives its association. A client coming back from the same address within it finds the block still its own. |
+| A closed association releases what it held | `RptEna` and `Resv` are reset in the model. `Owner` names the client that has the block enabled or reserved. |
+| `SqNum` and `ConfRev` | `SqNum` is zeroed on enable; `ConfRev` moves when `DatSet` does. A `DatSet` naming an unknown data set is refused, and a data set any control block refers to cannot be deleted. |
+
+`GI`, `PurgeBuf` and the setting group's `CnfEdit` are commands: they read false before and after.
 
 `GI` and the integrity period both report every member; they differ in reason code. `IntgPd` is
 how often and `TrgOps.integrity` is whether — a period without the trigger schedules nothing.
@@ -167,9 +207,13 @@ reasons.
 `InformationReport`s with the same `RptID` and `SqNum`, ascending `SubSeqNum`, and
 `MoreSegmentsFollow` on all but the last. The client joins them.
 
-**Bounded queues.** Reports and command terminations are queued per association
-(`ServerConfig::outbound_queue`, 256 PDUs by default). When the queue fills, the association is
-closed; a buffered block's entries stay in the ring for the client to resume.
+**Slow clients.** An entry of a buffered block stays in its ring until the connection has room
+for it, so a client that is slow, or that loses its connection in the middle of a replay, comes
+back to the entries it did not get. Unbuffered reports have nowhere to wait but the
+[outbound queue](#slow-silent-and-vanished-clients).
+
+Gathering windows, integrity periods and timeouts run in the server, whether or not a client is
+connected.
 
 Reports go out under the VMD-specific name `RPT`, so `rptID` in the SCD can be any string. SCL's
 `bufOvfl` defaults to true, but `BufOvfl` and `EntryID` exist only on buffered blocks; on an
@@ -184,9 +228,9 @@ it once, under `SG`; the server publishes it under two constraints:
 - `SE` is the edit copy, present only while a group is selected for editing; writes take effect
   at `CnfEdit`. Without a selected group, a write to `SE` is `object-access-denied`.
 
-The edit reservation belongs to one client. `CnfEdit` returns to false once applied. The
-`SGCB`'s `ResvTms` expires the reservation, and unlike a report control block's it does not
-outlive the association.
+The edit belongs to the client that wrote `EditSG`: only it may write `SE` or confirm. The edit
+ends with its association or when the `SGCB`'s `ResvTms` runs out; `EditSG` is then 0 again and
+what was written is discarded.
 
 ## Publisher control blocks
 
@@ -227,7 +271,7 @@ declares, and an ordinary report control block carries them:
   <DA name="serviceType" fc="SR" bType="Enum" type="ServiceType_E"/>
   <DA name="errorCode"   fc="SR" bType="Enum" type="ServiceError_E"/>
   <DA name="originatorID" fc="SR" bType="Octet64"/>
-  <DA name="t" fc="SR" bType="Timestamp"/>
+  <DA name="t" fc="SR" bType="Timestamp" dupd="true"/>   <!-- one report per service -->
   <DA name="rptEna" fc="SR" bType="BOOLEAN"/>   <!-- the block's own RptEna -->
 </DOType>
 ```
@@ -288,53 +332,87 @@ server.set_clock(Box::new(my_disciplined_clock));
 
 ## Controls
 
-All four control models, with a hook where the application decides:
+Without a hook every command is accepted and applied to the object's status: `stVal`, or
+`mxVal` and its `t` for an analogue setpoint (`APC`, `BAC`). That is a simulator. A device
+installs a hook, which decides:
 
 ```rust
-use iec61850_kit::server::Stage;
+use iec61850_kit::server::{Execution, Stage};
 
 server.on_control(Box::new(|event| match event.stage {
-    Stage::Operate => breaker.operate(&event.request.ctl_val).map_err(|_| AddCause::BlockedByProcess),
-    Stage::Select  => interlocking.check().map_err(|_| AddCause::BlockedByInterlocking),
-    Stage::Cancel  => Ok(()),
+    Stage::Select => interlocking.check().map(|()| Execution::Done).map_err(|_| AddCause::BlockedByInterlocking),
+    _ => Ok(Execution::Done),
 }));
 ```
 
-Without a hook every command is accepted and applied to the object's status: `stVal`, or
-`mxVal` and its `t` for an analogue setpoint (`APC`, `BAC`). The `AddCause` a hook returns is
-what the client is told.
+| Answer | What the server does |
+|---|---|
+| `Err(cause)` | refuses, and tells the client `cause` |
+| `Ok(Execution::Done)` | writes the status and, with enhanced security, confirms with a `CommandTermination` |
+| `Ok(Execution::Pending)` | writes nothing and waits for `ServerHandle::complete_control` |
 
-The hook runs while the server holds its model, so it must not call the `ServerHandle`; that
-deadlocks. Send the accepted command to another thread and commit the process's response there:
+`Pending` is for a process that takes time. The hook runs while the server holds its model, so it
+must not call the `ServerHandle` (that deadlocks): hand the event to the thread that drives the
+process, and let that thread commit the status and end the command.
 
 ```rust
 let (tx, rx) = std::sync::mpsc::channel();
 server.on_control(Box::new(move |event| {
-    let _ = tx.send(event.request.ctl_val.clone());
-    Ok(())
+    if event.stage == Stage::Operate {
+        let _ = tx.send((event.id, event.request.ctl_val.clone()));
+    }
+    Ok(Execution::Pending)
 }));
-let updates = server.handle();
-std::thread::spawn(move || for value in rx {
-    updates.txn().set("IED1LD0/MMXU1$MX$TotW$mag", value).commit();
+let device = server.handle();
+std::thread::spawn(move || for (id, value) in rx {
+    let outcome = breaker.drive(&value);                                // seconds, perhaps
+    if outcome.is_ok() {
+        device.txn().set("IED1LD0/CSWI1$ST$Pos$stVal", value).commit();
+    }
+    device.complete_control(id, outcome.map_err(|_| AddCause::BlockedByProcess));
 });
 ```
 
+The client gets the report of the new status first and the `CommandTermination` after it. A
+command nobody ends within the object's `operTimeout` (10 s when the file has none) ends with
+`TimeLimitOver`, and `complete_control` then returns false.
+
 **Time-activated operate.** An `Oper` whose `operTm` is in the future is armed: the write
 succeeds and the `CommandTermination` arrives when it runs. The hook is asked at execution time.
-`Cancel` or the end of the association disarms it. The delay is computed once from `operTm` and
+`Cancel` or the end of the association disarms it. One that has passed already runs at once,
+unless a maximum age is set (below). The delay is computed once from `operTm` and
 the wall clock, then held as a monotonic deadline.
 
 Rules the server enforces:
 
-- **A selection belongs to one client and one value.** An `Oper` from another association, or
-  with a different `ctlVal` than the `SBOw`, is `ObjectNotSelected`.
-- **A selection expires.**
+- **A selection belongs to one client and one value.** An `Oper` from another association is
+  `ObjectNotSelected`; one with a different `ctlVal` or `ctlNum` than the `SBOw` is
+  `InconsistentParameters`.
+- **A selection expires**, after the object's `sboTimeout` or `Server::set_sbo_timeout_ms`.
+- **An object carries out one command at a time.** While one is armed or running, every other
+  select or operate is `CommandAlreadyInExecution`. The client that sent it may `Cancel` it; the
+  hook is asked with the same `id`, and a running command then ends with `AbortionByCancel`. A
+  running command goes on when its association closes.
 - **Only an enhanced-security operate succeeds-then-fails**; a refused select is answered in its
   own response.
 - **`Beh` gates the command and `Test` must agree.** *Off*, *blocked* and *test/blocked* refuse
   with `AddCause::BlockedByMode`; *test* accepts only commands with `Test` set, other modes only
   without. `Beh` is read first, `Mod` as fallback; a value outside `1..=5` reads as *on*.
   `Cancel` is exempt.
+
+**Old commands.** Somebody on the path can hold a command back and deliver it hours later.
+`ServerConfig::max_command_age` (off by default) refuses an `SBOw` or `Oper` whose `T` lies
+further from the server's clock than the limit, either way, with `TimeLimitOver` and before the
+hook is asked. A command is refused as well when its `T` or the server's own clock says that it
+failed or is not synchronised, and when its `operTm` passed longer ago than the limit. Set it
+only where clients and server have synchronised clocks:
+
+```rust
+let cfg = ServerConfig { max_command_age: Some(Duration::from_secs(10)), ..ServerConfig::default() };
+```
+
+A late `Cancel` is honoured: it only withdraws what its own association selected or started, and
+refusing it would let that command run.
 
 ## Wind farms (IEC 61400-25)
 
@@ -384,14 +462,15 @@ the server itself depends on — its log, its SCL file — out of reach even und
 read-only unless `.writable()`; even then only an association the file-write policy allows
 (below) may receive, replace or delete a file.
 
-Files are read in ranges: `FileStore` is `list`, `info` and `read_at(path, offset, len)`, so a
-`FileRead` costs one chunk whatever the file's size. Implement it to serve records from anywhere:
+A `FileOpen` opens the file once and every `FileRead` takes the next chunk from it, so a transfer
+costs one chunk of memory whatever the file's size, and a file replaced meanwhile does not end up
+spliced into it. One truncated meanwhile fails the transfer. Implement `FileStore` to serve
+records from anywhere that reads and seeks:
 
 ```rust
 impl FileStore for MyArchive {
     fn list(&self, spec: Option<&str>) -> Vec<FileInfo> { … }
-    fn info(&self, path: &str) -> Option<FileInfo> { … }
-    fn read_at(&self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> { … }
+    fn open(&self, path: &str) -> Option<(FileInfo, Box<dyn FileReader>)> { … }   // File, Cursor<Vec<u8>>, …
 }
 ```
 
@@ -434,7 +513,9 @@ at ACSE with `authentication-failure`; the comparison is constant-time.
 ## Logs
 
 Log entries use the same trigger evaluation as reports. The log control block tracks
-`OldEnt`/`NewEnt`; `OldEnt` moving tells a returning client its resume point is gone.
+`OldEnt`/`NewEnt`; `OldEnt` moving tells a returning client its resume point is gone. With
+`TrgOps.integrity` and an `IntgPd`, every member is logged each period. A running log control
+block is not reconfigured, and it does not start without a data set the model has.
 
 When the file's `reasonCode` asks for it (the SCL default), an entry records why it was made, as
 a variable under the reserved name `ReasonCode`; the client returns it as `LogEntry::reason`.
@@ -494,8 +575,10 @@ let node = model.supervision().into_iter().find(|n| n.watches(gocb_ref));
 
 `Server::run` is an accept loop with a thread per association. Driving `Acsi` directly (sans-IO)
 requires waking at `Acsi::next_timeout` — the earliest gathering window, integrity period,
-select expiry, time-activated command, file transfer deadline or publisher frame — and sending
-what `Acsi::drain_frames` hands over.
+select expiry, time-activated or overdue command, file transfer deadline or publisher frame — and
+sending what `Acsi::drain_frames` hands over. `Acsi::commit` and `Acsi::on_timeout` return the
+unbuffered reports and terminations; take the buffered ones with `Acsi::next_buffered`, each when
+the one before has been sent.
 
 | Layer | Role |
 |---|---|
@@ -504,5 +587,5 @@ what `Acsi::drain_frames` hands over.
 | `Acsi` | a request in, an owned answer out — sans-IO |
 | `Server` | associations and threads |
 
-The server is tested against this crate's client, Wireshark, and the clients of libiec61850,
-IEC61850bean and csp0924's crates — see [Verification](@/docs/verification.md).
+The server is tested against this crate's client, Wireshark, and the clients of five other
+stacks — see [Verification](@/docs/verification.md).

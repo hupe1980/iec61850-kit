@@ -60,18 +60,18 @@
     <LNodeType id="PTRC_T" lnClass="PTRC"><DO name="Tr" type="ACT_T"/></LNodeType>
     <LNodeType id="TCTR_T" lnClass="TCTR"><DO name="AmpSv" type="SAV_T"/></LNodeType>
     <DOType id="INC_T" cdc="INC">
-      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="ACT_T" cdc="ACT">
-      <DA name="general" fc="ST" bType="BOOLEAN"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="general" fc="ST" bType="BOOLEAN" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="SAV_T" cdc="SAV">
       <DA name="instMag" fc="MX" bType="Struct" type="AnalogueValueI" dchg="true"/>
-      <DA name="q" fc="MX" bType="Quality"/>
+      <DA name="q" fc="MX" bType="Quality" qchg="true"/>
     </DOType>
     <DAType id="AnalogueValueI"><BDA name="i" bType="INT32"/></DAType>
     <EnumType id="Mod_E"><EnumVal ord="1">on</EnumVal></EnumType>

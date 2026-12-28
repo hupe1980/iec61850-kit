@@ -28,7 +28,7 @@ jobs:
           tshark -v 2>&1 | sed -n '1,5p'
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features
-      - run: cargo clippy --no-default-features --features goose,sv,mms
+      - run: cargo clippy --no-default-features --features goose,sv,routable,mms
       # Every feature has to stand on its own: a type that lives in the wrong module only
       # shows up when the module it borrows from is switched off. `--all-targets` and the
       # doctests are part of it — a unit test, an example or a doc example that reaches into
@@ -37,7 +37,7 @@ jobs:
       - run: |
           cargo check --all-targets --no-default-features || exit 1
           cargo test --doc --no-default-features || exit 1
-          for f in std goose sv mms scl pcap client server log-redb net cli; do
+          for f in std goose sv routable mms scl pcap client server log-redb net cli; do
             cargo check --all-targets --no-default-features --features "$f" || exit 1
             cargo test --doc --no-default-features --features "$f" || exit 1
           done
@@ -54,7 +54,7 @@ jobs:
       # The examples are documentation that has to keep working: each one runs to completion
       # with no network, no device and no arguments.
       - run: |
-          for e in goose_roundtrip sv_merging_unit mms_loopback scl_model server_from_scl supervised_subscriber; do
+          for e in goose_roundtrip sv_merging_unit mms_loopback scl_model server_from_scl supervised_subscriber routable_goose; do
             cargo run --all-features --example "$e" > /dev/null || exit 1
           done
       # What docs.rs builds, and therefore what a reader sees. Only the all-features build is
@@ -95,6 +95,28 @@ jobs:
         env:
           IEC61850_REQUIRE_INTEROP: "1"
 
+  # The same against the five stacks OT Fabric releases as images, pulled by digest: the
+  # station bus in both roles, and GOOSE and SV over UDP.
+  interop-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-features --test interop_fabric -- --test-threads=4
+        env:
+          IEC61850_REQUIRE_INTEROP: "1"
+
+  # Advisories, licences, bans and sources (`deny.toml`). The fuzz crate has a lock file of its
+  # own, which a check of the root does not see; it is not committed, so it is resolved here.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --locked cargo-deny --version 0.20.2
+      - run: cargo deny --locked check
+      - run: cargo deny --manifest-path fuzz/Cargo.toml check advisories
+
   no_std:
     runs-on: ubuntu-latest
     steps:
@@ -102,7 +124,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf
-      - run: cargo build --no-default-features --features goose,sv,mms --target thumbv7em-none-eabihf
+      - run: cargo build --no-default-features --features goose,sv,routable,mms --target thumbv7em-none-eabihf
   # The release ships `ied` for musl too; a dependency that only builds on glibc (an `ioctl`
   # request typed for one libc) must fail here, not after a tag.
   musl:

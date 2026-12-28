@@ -39,7 +39,7 @@ fn a_client_associates_browses_reads_and_writes() {
     assert_eq!(names, ["LLN0$ST$Beh$stVal", "MMXU1$MX$TotW$mag$f", "PTRC1$ST$Tr$general"]);
 
     assert_eq!(c.data_set_directory("IED1LD0").unwrap(), ["LLN0$dsTrip"]);
-    assert_eq!(c.data_set_members("IED1LD0", "LLN0$dsTrip").unwrap(), ["IED1LD0/PTRC1$ST$Tr$general"]);
+    assert_eq!(c.data_set_members("IED1LD0/LLN0$dsTrip").unwrap(), ["IED1LD0/PTRC1$ST$Tr$general"]);
 
     // A dotted reference plus a functional constraint is the ACSI form; the client maps it.
     let v = c.read("IED1LD0/MMXU1.TotW.mag.f", Fc::MX).unwrap();
@@ -49,7 +49,7 @@ fn a_client_associates_browses_reads_and_writes() {
 
     let many = c.read_many(&[("IED1LD0/MMXU1.TotW.mag.f", Fc::MX), ("IED1LD0/PTRC1.Tr.general", Fc::ST)]).unwrap();
     assert_eq!(many.len(), 2, "one round trip, two values");
-    assert_eq!(c.read_data_set("IED1LD0", "LLN0$dsTrip").unwrap().len(), 1);
+    assert_eq!(c.read_data_set("IED1LD0/LLN0$dsTrip").unwrap().len(), 1);
 
     c.write("IED1LD0/GGIO1.SPCSO1.stVal", Fc::ST, &Value::Boolean(true)).unwrap();
 
@@ -96,8 +96,11 @@ fn a_peer_that_hangs_up_mid_association_is_reported_rather_than_waited_on() {
         // Accept the connection and drop it without answering the COTP CR.
         let _ = listener.accept();
     });
-    let cfg =
-        ClientConfig { association: AssociationConfig { connect_timeout_ms: 500, ..AssociationConfig::default() }, connect_timeout: Duration::from_secs(2) };
+    let cfg = ClientConfig {
+        association: AssociationConfig { connect_timeout_ms: 500, ..AssociationConfig::default() },
+        connect_timeout: Duration::from_secs(2),
+        ..ClientConfig::default()
+    };
     let e = Client::connect_with(&addr, &cfg).unwrap_err();
     assert!(matches!(e, iec61850_kit::Error::Io(_)), "{e:?}");
 }
@@ -337,11 +340,11 @@ fn a_termination_for_another_command_is_not_mistaken_for_this_one() {
     let mut control = c.control(CONTROL_REFERENCE).model(ControlModel::DirectEnhanced).timeout(Duration::from_secs(2));
     let t = control.execute(&Value::dbpos(Dbpos::On)).expect("operate").expect("a termination");
     let mine = control.current_ctl_num().expect("a ctlNum was taken");
-    assert_eq!(t.ctl_num(), mine, "the termination for this command, not the one before it");
+    assert_eq!(t.ctl_num(), Some(mine), "the termination for this command, not the one before it");
 
     // And the stale one is still queued rather than silently thrown away.
     let stale = c.next_termination(Duration::from_millis(200)).unwrap().expect("the stale termination survived");
-    assert_eq!(stale.ctl_num(), mine.wrapping_add(100));
+    assert_eq!(stale.ctl_num(), Some(mine.wrapping_add(100)));
     c.release().unwrap();
 }
 

@@ -23,19 +23,21 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::acsi::{Acsi, AcsiConfig, AssocId};
+use super::acsi::{Acsi, AcsiConfig, Answer, AssocId, error_class};
+use super::control::CommandId;
 use super::ied::Ied;
 use crate::common::{Error, Instant, Result};
 use crate::proto::data::Value;
 use crate::proto::mms::Mms;
 use crate::proto::mms::association::{Association, AssociationConfig, AssociationEvent, PORT};
+use crate::proto::mms::control::AddCause;
 
 /// How the server behaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,14 +55,24 @@ pub struct ServerConfig {
     pub poll_interval: Duration,
     /// PDUs queued for one client before the server gives up on it.
     ///
-    /// Reports and command terminations are produced by whichever thread committed the change
-    /// and drained by the connection thread, so a client that stops reading its socket makes
-    /// that queue grow, and an unbounded one is a remote memory exhaustion. When the queue
-    /// fills, the **association is closed**: a buffered report control
-    /// block keeps its entries and the client resumes from its `EntryID` when it comes back,
-    /// which is precisely what `BR` is for, and dropping reports silently instead would leave
-    /// a SCADA client believing it had seen everything.
+    /// Unbuffered reports and command terminations are queued by whichever thread committed the
+    /// change and sent by the connection thread. When the queue of a client that is not keeping
+    /// up is full, the **association is closed**: dropping reports silently would leave it
+    /// believing it had seen everything. Buffered reports are not queued; they wait in their
+    /// control block until the connection has room for them.
     pub outbound_queue: usize,
+    /// How long a client may leave the server's data unread before its association is closed.
+    pub write_timeout: Duration,
+    /// After this much silence the system starts asking whether the peer is still there (TCP
+    /// keepalive), and then every quarter of it; the association of one that never answers is
+    /// closed, which frees its reports and its slot. `None` leaves it to the clients. It does
+    /// not apply to [`Server::serve_stream`], whose stream is the application's.
+    pub keepalive: Option<Duration>,
+    /// How far the time of a command may lie from the server's clock, either way (default
+    /// `None`: not checked). It refuses commands that were held back on their way or recorded
+    /// and sent again, and needs clients and server to have synchronised clocks. What exactly is
+    /// refused: [`Controls::set_max_command_age`](super::Controls::set_max_command_age).
+    pub max_command_age: Option<Duration>,
 }
 
 impl Default for ServerConfig {
@@ -71,16 +83,99 @@ impl Default for ServerConfig {
             max_associations: 16,
             poll_interval: Duration::from_millis(20),
             outbound_queue: 256,
+            write_timeout: Duration::from_secs(10),
+            keepalive: Some(Duration::from_secs(20)),
+            max_command_age: None,
         }
     }
 }
 
 impl ServerConfig {
-    fn read_interval(&self) -> Duration {
-        match self.association.connect_timeout_ms {
+    fn stream_timeouts(&self) -> StreamTimeouts {
+        let read = match self.association.connect_timeout_ms {
             0 => self.poll_interval,
             ms => self.poll_interval.min(Duration::from_millis(ms)),
+        };
+        StreamTimeouts { read, write: self.write_timeout }
+    }
+}
+
+/// What [`Server::serve_stream`] needs a stream to be set to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamTimeouts {
+    /// How long one read may block: it is how often the session looks for reports to send.
+    pub read: Duration,
+    /// How long one write may block: [`ServerConfig::write_timeout`].
+    pub write: Duration,
+}
+
+/// The model behind its lock, and what wakes the timer thread that also needs it.
+#[derive(Debug)]
+struct Core {
+    shared: Mutex<Shared>,
+    rearm: Condvar,
+}
+
+impl Core {
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Turn whatever is dirty into reports, hand each to the association that asked for it, and
+    /// see to it that the timers know what is due next.
+    fn publish(&self, shared: &mut Shared, now: Instant) {
+        let due = shared.acsi.commit(now);
+        shared.dispatch(due);
+        if shared.acsi.next_model_timeout().is_some_and(|next| next < shared.sleeping_until) {
+            self.rearm.notify_one();
         }
+    }
+
+    /// The timer thread: gathering windows, integrity periods, control and reservation timeouts,
+    /// whether or not a client is connected.
+    fn run_timers(&self) {
+        let mut shared = self.lock();
+        while !shared.closed {
+            let now = Instant(now_nanos());
+            let wait = shared.acsi.next_model_timeout().map(|next| next.0.saturating_sub(now.0));
+            if wait == Some(0) {
+                let due = shared.acsi.on_model_timeout(now);
+                shared.dispatch(due);
+                drop(shared);
+                shared = self.lock();
+                continue;
+            }
+            shared.sleeping_until = Instant(wait.map_or(u64::MAX, |ns| now.0.saturating_add(ns)));
+            shared = match wait {
+                Some(ns) => self.rearm.wait_timeout(shared, Duration::from_nanos(ns)).unwrap_or_else(PoisonError::into_inner).0,
+                None => self.rearm.wait(shared).unwrap_or_else(PoisonError::into_inner),
+            };
+            shared.sleeping_until = Instant::ZERO;
+        }
+    }
+}
+
+/// The core as the server, its handles and its sessions hold it. The background threads hold
+/// only the [`Core`], and end when the last of these is gone.
+#[derive(Debug)]
+struct Owner(Arc<Core>);
+
+impl core::ops::Deref for Owner {
+    type Target = Core;
+
+    fn deref(&self) -> &Core {
+        &self.0
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let mut shared = self.lock();
+        shared.closed = true;
+        if let Some(wake) = &shared.wake {
+            wake.stop();
+        }
+        self.rearm.notify_one();
     }
 }
 
@@ -94,6 +189,27 @@ struct Shared {
     next_assoc: AssocId,
     /// Wakes the process-bus publisher thread when a commit may have produced a frame.
     wake: Option<Arc<Wake>>,
+    /// The timer thread was started.
+    timing: bool,
+    /// When the timer thread wakes by itself; zero while it is not asleep.
+    sleeping_until: Instant,
+    /// Nobody is left to serve or to be served.
+    closed: bool,
+}
+
+impl Shared {
+    /// Hand each PDU to the association it belongs to, and wake the process bus for the frames
+    /// the same change produced.
+    fn dispatch(&self, due: Vec<(AssocId, Vec<u8>)>) {
+        for (assoc, pdu) in due {
+            if let Some(out) = self.outbound.get(&assoc) {
+                out.send(pdu);
+            }
+        }
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
+    }
 }
 
 /// A flag and the condition variable the publisher thread sleeps on.
@@ -101,12 +217,18 @@ struct Shared {
 struct Wake {
     pending: Mutex<bool>,
     cv: Condvar,
+    stopped: AtomicBool,
 }
 
 impl Wake {
     fn notify(&self) {
         *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.cv.notify_one();
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.notify();
     }
 
     /// Sleep until notified or until `timeout` (`None`: until notified) has passed.
@@ -136,9 +258,8 @@ struct Outbound {
 impl Outbound {
     /// Queue one PDU, or record that the client is not keeping up.
     fn send(&self, pdu: Vec<u8>) {
-        match self.tx.try_send(pdu) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.stalled.store(true, Ordering::Relaxed),
+        if self.tx.try_send(pdu).is_err() {
+            self.stalled.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -153,7 +274,7 @@ fn now_nanos() -> u64 {
 #[derive(Debug)]
 pub struct Server<L = TcpListener> {
     listener: L,
-    shared: Arc<Mutex<Shared>>,
+    core: Arc<Owner>,
     cfg: ServerConfig,
     /// A process-bus sink registered with [`Server::publish_to`], waiting for the server to
     /// start serving: its thread is spawned then, not when it is registered.
@@ -180,7 +301,7 @@ impl core::fmt::Debug for ProcessBusStart {
 /// and another serving clients, and this is the seam between them.
 #[derive(Clone, Debug)]
 pub struct ServerHandle {
-    shared: Arc<Mutex<Shared>>,
+    core: Arc<Owner>,
 }
 
 impl Server {
@@ -209,14 +330,26 @@ impl Server {
     /// The address the server is listening on, which is how a caller learns the port it got
     /// when it asked for zero.
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        self.listener.local_addr().map_err(|e| Error::Io(e.to_string()))
+        self.listener.local_addr().map_err(|e| io_error(&e))
     }
 
     /// Accept associations for ever, one thread each.
+    ///
+    /// A connection that fails while it is being accepted, or a system that is out of
+    /// descriptors or threads for the moment, does not end it: it goes on with the next.
+    ///
+    /// # Errors
+    /// When a background thread cannot be started, or the listener itself is unusable.
     pub fn run(&self) -> Result<()> {
-        self.start_process_bus()?;
+        self.start()?;
         loop {
-            self.accept_one()?;
+            match self.accept() {
+                Ok(()) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::Interrupted) => {}
+                Err(e) if e.kind() == ErrorKind::InvalidInput => return Err(io_error(&e)),
+                // What is missing comes back when a client leaves, not at once.
+                Err(_) => std::thread::sleep(ACCEPT_BACKOFF),
+            }
         }
     }
 
@@ -225,17 +358,17 @@ impl Server {
     /// Returns as soon as the connection is handed over, so a test can accept a known number
     /// of clients without a background accept loop it then has to stop.
     pub fn accept_one(&self) -> Result<()> {
-        self.start_process_bus()?;
-        let (stream, peer) = self.listener.accept().map_err(|e| Error::Io(e.to_string()))?;
+        self.start()?;
+        self.accept().map_err(|e| io_error(&e))
+    }
+
+    fn accept(&self) -> std::io::Result<()> {
+        let (stream, peer) = self.listener.accept()?;
         let Some(session) = self.reserve(peer.ip()) else { return Ok(()) };
         let cfg = self.cfg.clone();
-        std::thread::Builder::new()
-            .spawn(move || {
-                if stream.set_nodelay(true).is_ok() {
-                    let _ = session.serve(stream, &cfg, |tcp, t| tcp.set_read_timeout(Some(t)));
-                }
-            })
-            .map_err(|e| Error::Io(e.to_string()))?;
+        std::thread::Builder::new().spawn(move || {
+            let _ = session.serve(stream, &cfg, |tcp, timeouts| configure_tcp(tcp, timeouts, cfg.keepalive));
+        })?;
         Ok(())
     }
 }
@@ -251,9 +384,21 @@ impl<L> Server<L> {
     fn with_listener(listener: L, ied: Ied, cfg: &ServerConfig) -> Self {
         let mut acsi = Acsi::with_config(ied, cfg.acsi.clone());
         acsi.set_max_pdu(cfg.association.max_pdu as usize);
+        acsi.set_max_command_age(cfg.max_command_age);
         Server {
             listener,
-            shared: Arc::new(Mutex::new(Shared { acsi, outbound: BTreeMap::new(), next_assoc: 1, wake: None })),
+            core: Arc::new(Owner(Arc::new(Core {
+                shared: Mutex::new(Shared {
+                    acsi,
+                    outbound: BTreeMap::new(),
+                    next_assoc: 1,
+                    wake: None,
+                    timing: false,
+                    sleeping_until: Instant::ZERO,
+                    closed: false,
+                }),
+                rearm: Condvar::new(),
+            }))),
             cfg: cfg.clone(),
             process_bus: Mutex::new(None),
         }
@@ -261,43 +406,44 @@ impl<L> Server<L> {
 
     /// A handle for the application to update the model through.
     pub fn handle(&self) -> ServerHandle {
-        ServerHandle { shared: Arc::clone(&self.shared) }
+        ServerHandle { core: Arc::clone(&self.core) }
     }
 
     /// Ask `hook` before every select, operate and cancel.
     ///
     /// Without one every command is accepted and applied to the object's status (`stVal`, or
-    /// `mxVal` for an analogue setpoint), which is what a simulator wants; a device installs a
-    /// hook that drives the process and refuses with the `AddCause` that says why.
+    /// `mxVal` for an analogue setpoint), which is what a simulator wants.
     ///
-    /// The hook runs while the server holds its model, so it must not call the
-    /// [`ServerHandle`]: that deadlocks. Send the accepted command to another thread and commit
-    /// the process's response there with [`ServerHandle::txn`].
+    /// The hook decides, it does not drive: it runs while the server holds its model, so calling
+    /// the [`ServerHandle`] from it deadlocks. For a process that takes time, hand the event to
+    /// another thread and answer [`Execution::Pending`](super::Execution::Pending). That thread
+    /// commits the status as it changes, then ends the command with
+    /// [`ServerHandle::complete_control`].
     pub fn on_control(&mut self, hook: super::control::ControlHook) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.on_control(hook);
+        self.core.lock().acsi.on_control(hook);
     }
 
-    /// How long a select-before-operate selection is held before it expires.
+    /// How long a select-before-operate selection is held on an object whose model does not say.
     pub fn set_sbo_timeout_ms(&mut self, ms: u64) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_sbo_timeout_ms(ms);
+        self.core.lock().acsi.set_sbo_timeout_ms(ms);
     }
 
     /// Serve files from `store` — a [`DirectoryStore`](super::DirectoryStore) over a
     /// directory, or an application's own. Without one the server has no files.
     pub fn set_file_store(&mut self, store: Box<dyn super::files::FileStore>) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_file_store(store);
+        self.core.lock().acsi.set_file_store(store);
     }
 
     /// Keep the log entries in `store` instead of the default bounded in-memory one — e.g. a
     /// `RedbLog` (feature `log-redb`) to survive a restart. What the store already holds is
     /// published in the log control blocks at once.
     pub fn set_log_store(&mut self, store: Box<dyn super::LogStore>) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_log_store(store);
+        self.core.lock().acsi.set_log_store(store);
     }
 
     /// The logs the model declares, as full references — the list a store is opened for.
     pub fn log_references(&self) -> Vec<String> {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.log_references().to_vec()
+        self.core.lock().acsi.log_references().to_vec()
     }
 
     /// Replace the wall clock every absolute timestamp is read from.
@@ -307,7 +453,7 @@ impl<L> Server<L> {
     /// device with a PTP- or SNTP-disciplined source supplies one whose readings carry the
     /// real time quality.
     pub fn set_clock(&mut self, clock: Box<dyn crate::common::Clock + Send + Sync>) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_clock(clock);
+        self.core.lock().acsi.set_clock(clock);
     }
 
     /// Publish this IED's GOOSE and sampled values on `link` (feature `net`).
@@ -323,7 +469,7 @@ impl<L> Server<L> {
     /// thread spawned before the drop would keep them.
     #[cfg(feature = "net")]
     pub fn publish_on(&mut self, link: crate::net::Link) -> Result<()> {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_source_mac(link.mac());
+        self.core.lock().acsi.set_source_mac(link.mac());
         self.publish_to(move |frame| {
             let _ = link.send(frame);
         })
@@ -340,12 +486,24 @@ impl<L> Server<L> {
         Ok(())
     }
 
+    /// Start the background threads, each once.
+    fn start(&self) -> Result<()> {
+        self.start_process_bus()?;
+        let mut shared = self.core.lock();
+        if !shared.timing {
+            let core = Arc::clone(&self.core.0);
+            std::thread::Builder::new().name(String::from("mms-timers")).spawn(move || core.run_timers()).map_err(|e| io_error(&e))?;
+            shared.timing = true;
+        }
+        Ok(())
+    }
+
     /// Start the process-bus thread for a registered sink, once.
     fn start_process_bus(&self) -> Result<()> {
         let Some(ProcessBusStart { mut sink }) = self.process_bus.lock().unwrap_or_else(PoisonError::into_inner).take() else { return Ok(()) };
         let wake = Arc::new(Wake::default());
         let bus = {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.core.lock();
             guard.wake = Some(Arc::clone(&wake));
             guard.acsi.process_bus()
         };
@@ -353,43 +511,41 @@ impl<L> Server<L> {
             let notify = Arc::clone(&wake);
             bus.lock().unwrap_or_else(PoisonError::into_inner).set_notify(super::process_bus::Notify(Arc::new(move || notify.notify())));
         }
-        std::thread::Builder::new()
-            .name(String::from("process-bus"))
-            .spawn(move || publish_loop(&bus, &wake, &mut *sink))
-            .map_err(|e| Error::Io(e.to_string()))?;
+        std::thread::Builder::new().name(String::from("process-bus")).spawn(move || publish_loop(&bus, &wake, &mut *sink)).map_err(|e| io_error(&e))?;
         Ok(())
     }
 
     /// GOOSE and sampled-value frames lost because the publishing thread could not keep up —
     /// zero on a healthy server.
     pub fn frames_dropped(&self) -> u64 {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.frames_dropped()
+        self.core.lock().acsi.frames_dropped()
     }
 
     /// The source address of published GOOSE and sampled-value frames.
     pub fn set_source_mac(&mut self, mac: crate::common::MacAddr) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_source_mac(mac);
+        self.core.lock().acsi.set_source_mac(mac);
     }
 
     /// The system frequency for sampled-value blocks whose `smpRate` counts samples per period.
     pub fn set_nominal_hz(&mut self, hz: u32) {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.set_nominal_hz(hz);
+        self.core.lock().acsi.set_nominal_hz(hz);
     }
 
     /// Serve one application-supplied blocking stream until MMS release, EOF or error.
     ///
     /// Pass the peer IP from trusted transport metadata for report ownership. The caller
-    /// completes TLS verification and bounds writes before handoff. The callback configures
-    /// the read timeout so idle sessions can deliver reports and advance timers. A full
-    /// server returns [`Error::LimitExceeded`] before accessing the stream.
-    pub fn serve_stream<S: Read + Write>(&self, stream: S, peer: IpAddr, set_read_timeout: impl FnOnce(&mut S, Duration) -> std::io::Result<()>) -> Result<()> {
-        self.start_process_bus()?;
+    /// completes TLS verification before handoff. `configure` sets both timeouts on the stream:
+    /// without the read one an idle session delivers no reports, without the write one a client
+    /// that stops reading holds its session for ever. A full server returns
+    /// [`Error::LimitExceeded`] before accessing the stream.
+    pub fn serve_stream<S: Read + Write>(&self, stream: S, peer: IpAddr, configure: impl FnOnce(&mut S, StreamTimeouts) -> std::io::Result<()>) -> Result<()> {
+        self.start()?;
         let session = self.reserve(peer).ok_or(Error::LimitExceeded { limit: "MMS associations", value: self.cfg.max_associations.saturating_add(1) })?;
-        session.serve(stream, &self.cfg, set_read_timeout)
+        session.serve(stream, &self.cfg, configure)
     }
 
     fn reserve(&self, peer: IpAddr) -> Option<Session> {
-        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.core.lock();
         if guard.outbound.len() >= self.cfg.max_associations {
             return None;
         }
@@ -403,22 +559,24 @@ impl<L> Server<L> {
             IpAddr::V6(ip) => ip.octets().to_vec(),
         };
         guard.acsi.on_association_opened(id, owner);
-        Some(Session { id, shared: Arc::clone(&self.shared), outbound, stalled })
+        Some(Session { id, core: Arc::clone(&self.core), outbound, stalled })
     }
 }
 
 struct Session {
     id: AssocId,
-    shared: Arc<Mutex<Shared>>,
+    core: Arc<Owner>,
     outbound: Receiver<Vec<u8>>,
     stalled: Arc<AtomicBool>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.core.lock();
         guard.outbound.remove(&self.id);
-        guard.acsi.on_association_closed(self.id, Instant(now_nanos()));
+        let now = Instant(now_nanos());
+        guard.acsi.on_association_closed(self.id, now);
+        self.core.publish(&mut guard, now);
     }
 }
 
@@ -426,7 +584,7 @@ impl ServerHandle {
     /// GOOSE and sampled-value frames lost because the publishing thread could not keep up —
     /// zero on a healthy server.
     pub fn frames_dropped(&self) -> u64 {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.frames_dropped()
+        self.core.lock().acsi.frames_dropped()
     }
 
     /// Begin a transaction. Nothing is visible to a client until [`Txn::commit`].
@@ -436,24 +594,37 @@ impl ServerHandle {
 
     /// Read a value out of the model, as a client would see it.
     pub fn read(&self, reference: &str) -> Option<Value> {
-        let guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.core.lock();
         let (domain, item) = reference.split_once('/')?;
         guard.acsi.ied.read(domain, item)
     }
 
+    /// The process finished the command `id`, which the control hook answered with
+    /// [`Execution::Pending`](super::Execution::Pending): it succeeded, or failed for the reason
+    /// given. Commit the status it ended in first; the client then sees that status before the
+    /// `CommandTermination`.
+    ///
+    /// False when no such command is running: the client cancelled it or it ran out of time.
+    pub fn complete_control(&self, id: CommandId, outcome: core::result::Result<(), AddCause>) -> bool {
+        let mut guard = self.core.lock();
+        let running = guard.acsi.complete_control(id, outcome);
+        self.core.publish(&mut guard, Instant(now_nanos()));
+        running
+    }
+
     /// Associations currently open.
     pub fn associations(&self) -> usize {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner).outbound.len()
+        self.core.lock().outbound.len()
     }
 
     /// Apply a batch of writes and publish what they trigger.
     fn commit(&self, writes: Vec<(String, Value)>) -> Vec<core::result::Result<(), i64>> {
-        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.core.lock();
         let mut out = Vec::with_capacity(writes.len());
         for (reference, value) in writes {
             out.push(guard.acsi.ied.write(&reference, value));
         }
-        publish(&mut guard, Instant(now_nanos()));
+        self.core.publish(&mut guard, Instant(now_nanos()));
         out
     }
 
@@ -466,7 +637,7 @@ impl ServerHandle {
     /// has not moved is dropped too, so a supervision poll is not a data change once a second
     /// on every report control block watching the logical node.
     fn supervision_writes(&self, candidates: Vec<(String, Value)>) -> Vec<(String, Value)> {
-        let guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.core.lock();
         let ied = &guard.acsi.ied;
         let now = guard.acsi.wall_clock();
         let mut out = Vec::with_capacity(candidates.len() * 3);
@@ -544,15 +715,6 @@ impl Txn<'_> {
     }
 }
 
-/// Turn whatever is dirty into reports and hand each to the association that asked for it.
-fn publish(shared: &mut Shared, now: Instant) {
-    let due = shared.acsi.commit(now);
-    dispatch(shared, due);
-    if let Some(w) = &shared.wake {
-        w.notify();
-    }
-}
-
 /// The process-bus thread: run the publishers' timers, hand what they produced to `sink`
 /// outside the lock, and sleep until the next deadline or until a commit queues a frame.
 ///
@@ -561,7 +723,7 @@ fn publish(shared: &mut Shared, now: Instant) {
 fn publish_loop(bus: &Arc<Mutex<super::process_bus::Publishers>>, wake: &Wake, sink: &mut dyn FnMut(&[u8])) {
     // One reusable buffer per frame of a tick: after the first ticks nothing is allocated.
     let mut frames: Vec<Vec<u8>> = Vec::new();
-    loop {
+    while !wake.stopped.load(Ordering::Relaxed) {
         let (count, next) = {
             let mut pubs = bus.lock().unwrap_or_else(PoisonError::into_inner);
             pubs.on_timeout(Instant(now_nanos()));
@@ -585,12 +747,58 @@ fn publish_loop(bus: &Arc<Mutex<super::process_bus::Publishers>>, wake: &Wake, s
     }
 }
 
-/// Hand each PDU to the association it belongs to.
-fn dispatch(shared: &Shared, due: Vec<(AssocId, Vec<u8>)>) {
-    for (assoc, pdu) in due {
-        if let Some(out) = shared.outbound.get(&assoc) {
-            out.send(pdu);
+fn configure_tcp(tcp: &mut TcpStream, timeouts: StreamTimeouts, keepalive: Option<Duration>) -> std::io::Result<()> {
+    tcp.set_nodelay(true)?;
+    if let Some(idle) = keepalive {
+        let probes = socket2::TcpKeepalive::new().with_time(idle);
+        // These have no interval per socket; the system's applies.
+        #[cfg(not(any(target_os = "openbsd", target_os = "haiku", target_os = "solaris", target_os = "aix")))]
+        let probes = probes.with_interval((idle / 4).max(Duration::from_secs(1)));
+        socket2::SockRef::from(&*tcp).set_tcp_keepalive(&probes)?;
+    }
+    tcp.set_read_timeout(Some(timeouts.read))?;
+    tcp.set_write_timeout(Some(timeouts.write))
+}
+
+/// How long [`Server::run`] waits before it accepts again when the system could not.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Buffered reports sent in a row before a session looks at its client's requests again.
+const REPORTS_IN_A_ROW: usize = 256;
+
+fn io_error(e: &std::io::Error) -> Error {
+    Error::Io(e.to_string())
+}
+
+/// Send what the association has produced. Each packet has to be taken within `limit`: the
+/// socket's own timeout starts again with every octet a client reads, so it alone would let one
+/// that reads an octet at a time hold the session for ever.
+fn flush<S: Write>(stream: &mut S, assoc: &mut Association, limit: Duration) -> Result<()> {
+    while let Some(mut packet) = assoc.poll_transmit() {
+        let started = std::time::Instant::now();
+        while !packet.is_empty() {
+            match stream.write(packet) {
+                Ok(0) => return Err(io_error(&ErrorKind::WriteZero.into())),
+                Ok(n) => packet = packet.get(n..).unwrap_or_default(),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error(&e)),
+            }
+            if !packet.is_empty() && started.elapsed() >= limit {
+                return Err(Error::Io(String::from("the client does not read what it is sent")));
+            }
         }
+    }
+    stream.flush().map_err(|e| io_error(&e))
+}
+
+/// Answer a request. An answer the client's PDU does not hold is a service error, not silence:
+/// the client would wait for it until its own timeout.
+fn respond(assoc: &mut Association, invoke_id: i64, answer: &Answer) {
+    let sent = answer.encode(invoke_id).and_then(|bytes| if bytes.is_empty() { Ok(()) } else { assoc.send_encoded(&bytes) });
+    if sent.is_err()
+        && let Ok(bytes) = (Answer::Error { class: error_class::RESOURCE, code: 0 }).encode(invoke_id)
+    {
+        let _ = assoc.send_encoded(&bytes);
     }
 }
 
@@ -598,8 +806,8 @@ fn dispatch(shared: &Shared, due: Vec<(AssocId, Vec<u8>)>) {
 /// `FileRead` or `FileClose`), if one is due. It is issued and the loop goes on: the answer
 /// arrives as an event like any other, so a client that answers slowly holds its own transfer
 /// and nothing else.
-fn issue_transfer_calls(shared: &Arc<Mutex<Shared>>, assoc: &mut Association, id: AssocId, now: Instant) {
-    let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+fn issue_transfer_calls(core: &Core, assoc: &mut Association, id: AssocId, now: Instant) {
+    let mut guard = core.lock();
     loop {
         let issued = match guard.acsi.obtain_call(id) {
             None => return,
@@ -618,10 +826,9 @@ fn issue_transfer_calls(shared: &Arc<Mutex<Shared>>, assoc: &mut Association, id
 
 impl Session {
     /// One association, from the COTP connection request to the release.
-    fn serve<S: Read + Write>(&self, mut stream: S, cfg: &ServerConfig, set_read_timeout: impl FnOnce(&mut S, Duration) -> std::io::Result<()>) -> Result<()> {
-        set_read_timeout(&mut stream, cfg.read_interval()).map_err(|e| Error::Io(e.to_string()))?;
+    fn serve<S: Read + Write>(&self, mut stream: S, cfg: &ServerConfig, configure: impl FnOnce(&mut S, StreamTimeouts) -> std::io::Result<()>) -> Result<()> {
+        configure(&mut stream, cfg.stream_timeouts()).map_err(|e| io_error(&e))?;
         let id = self.id;
-        let shared = &self.shared;
         let handshake_deadline = Instant(now_nanos()).plus_millis(cfg.association.connect_timeout_ms);
         let mut assoc = Association::server(cfg.association.clone());
         let mut buf = vec![0u8; 8192];
@@ -637,16 +844,8 @@ impl Session {
             match read {
                 Ok(0) => return Ok(()),
                 Ok(n) => assoc.on_bytes(now, buf.get(..n).unwrap_or(&[])),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
-                Err(e) => return Err(Error::Io(e.to_string())),
-            }
-
-            {
-                // A gathering window or an integrity period may have come due while this thread
-                // was in the socket read, and nothing else will notice.
-                let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                let due = guard.acsi.on_timeout(now);
-                dispatch(&guard, due);
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(io_error(&e)),
             }
 
             let mut requests: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -659,7 +858,7 @@ impl Session {
                     // `FileOpen`/`FileRead`/`FileClose` of an `ObtainFile`. The last one ends the
                     // transfer and answers the client's `ObtainFile`.
                     AssociationEvent::Response { invoke_id, pdu } => {
-                        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut guard = self.core.lock();
                         let answer = match Mms::parse(&pdu, &limits) {
                             Ok(mms) => guard.acsi.obtain_response(id, invoke_id, &mms),
                             Err(_) => guard.acsi.obtain_failed(id, Some(invoke_id)),
@@ -670,7 +869,7 @@ impl Session {
                         }
                     }
                     AssociationEvent::Timeout { invoke_id } | AssociationEvent::Malformed { invoke_id: Some(invoke_id), .. } => {
-                        let answer = shared.lock().unwrap_or_else(PoisonError::into_inner).acsi.obtain_failed(id, Some(invoke_id));
+                        let answer = self.core.lock().acsi.obtain_failed(id, Some(invoke_id));
                         if let Some(bytes) = answer {
                             let _ = assoc.send_encoded(&bytes);
                         }
@@ -680,7 +879,7 @@ impl Session {
                     // *down*, so the server's own configured size is an upper bound, not an
                     // agreement, and a report larger than this is segmented rather than dropped.
                     AssociationEvent::Established(n) => {
-                        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut guard = self.core.lock();
                         guard.acsi.set_association_max_pdu(id, n.max_pdu);
                         guard.acsi.set_authenticated(id, n.authenticated);
                     }
@@ -692,56 +891,121 @@ impl Session {
 
             for (invoke_id, pdu) in requests {
                 let answer = {
-                    let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = self.core.lock();
                     let answer = match Mms::parse(&pdu, &limits) {
                         Ok(Mms::ConfirmedRequest { service, .. }) => guard.acsi.request(id, now, &service),
                         // Not a confirmed request, or not a PDU at all — which ISO 9506 answers
                         // with a reject naming the *PDU*, not with a service error naming a
                         // service that was never called.
-                        _ => super::acsi::Answer::INVALID_PDU,
+                        _ => Answer::INVALID_PDU,
                     };
                     // An `ObtainFile` is answered when the file has arrived, not now.
-                    if matches!(answer, super::acsi::Answer::Deferred) {
+                    if matches!(answer, Answer::Deferred) {
                         guard.acsi.obtain_bind(id, invoke_id);
                     }
+                    self.core.publish(&mut guard, now);
                     answer
                 };
-                if let Ok(bytes) = answer.encode(invoke_id)
-                    && !bytes.is_empty()
-                {
-                    let _ = assoc.send_encoded(&bytes);
-                }
-                // A commit may have happened inside the request — a control that changed a
-                // position, a `GI` that asked for a report — so the queues are drained below.
-                let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                publish(&mut guard, now);
+                respond(&mut assoc, invoke_id, &answer);
+                self.deliver(&mut stream, &mut assoc, cfg.write_timeout)?;
             }
 
-            issue_transfer_calls(shared, &mut assoc, id, now);
-
-            loop {
-                match self.outbound.try_recv() {
-                    Ok(pdu) => {
-                        let _ = assoc.send_encoded(&pdu);
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Ok(()),
-                }
-            }
-
-            while let Some(packet) = assoc.poll_transmit() {
-                stream.write_all(packet).map_err(|e| Error::Io(e.to_string()))?;
-            }
-            stream.flush().map_err(|e| Error::Io(e.to_string()))?;
-            if closed {
-                return Ok(());
-            }
-            // The client is not draining its socket and its queue has filled. Closing is what
-            // bounds the server's memory; a buffered control block keeps its entries, so the
-            // client resumes from its `EntryID` rather than losing them.
-            if self.stalled.load(Ordering::Relaxed) {
+            issue_transfer_calls(&self.core, &mut assoc, id, now);
+            self.deliver(&mut stream, &mut assoc, cfg.write_timeout)?;
+            // A client that does not keep up with its unbuffered reports has lost some, and the
+            // only honest way to say so is to end the association.
+            if closed || self.stalled.load(Ordering::Relaxed) {
                 return Ok(());
             }
         }
+    }
+
+    /// Send the answers, then the reports and terminations waiting for this client.
+    fn deliver<S: Write>(&self, stream: &mut S, assoc: &mut Association, limit: Duration) -> Result<()> {
+        // Taken before the buffered reports and sent after them: the status a termination
+        // confirms is then always ahead of it.
+        let queued: Vec<Vec<u8>> = self.outbound.try_iter().collect();
+        flush(stream, assoc, limit)?;
+        // One at a time, each only when the one before has left: what is not sent when the
+        // connection breaks stays in the control block for the client's return.
+        for _ in 0..REPORTS_IN_A_ROW {
+            let report = self.core.lock().acsi.next_buffered(self.id);
+            if report.is_empty() {
+                break;
+            }
+            for pdu in &report {
+                let _ = assoc.send_encoded(pdu);
+            }
+            flush(stream, assoc, limit)?;
+        }
+        for pdu in &queued {
+            let _ = assoc.send_encoded(pdu);
+        }
+        flush(stream, assoc, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY: &str = r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL"><Header id="e"/>
+        <IED name="IED1"><AccessPoint name="P1"><Server><LDevice inst="LD0"><LN0 lnClass="LLN0" inst="" lnType="L"/></LDevice></Server></AccessPoint></IED>
+        <DataTypeTemplates><LNodeType id="L" lnClass="LLN0"/></DataTypeTemplates></SCL>"#;
+
+    /// An accept that fails for now is what running out of descriptors looks like; a listener
+    /// that would have to block and may not is the same error path without the exhaustion.
+    #[test]
+    fn an_accept_that_fails_does_not_end_the_server() {
+        let server = Server::bind("127.0.0.1:0", Ied::from_scl(EMPTY, None).unwrap()).unwrap();
+        let (addr, handle) = (server.local_addr().unwrap(), server.handle());
+        let listener = server.listener.try_clone().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(server.accept_one().is_err());
+        let running = std::thread::spawn(move || server.run());
+        std::thread::sleep(Duration::from_millis(50));
+        listener.set_nonblocking(false).unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        for _ in 0..200 {
+            if handle.associations() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running.is_finished());
+        assert_eq!(handle.associations(), 1);
+    }
+
+    /// The background threads end with the last thing that could use them.
+    #[test]
+    fn the_timer_thread_ends_with_the_server() {
+        let server = Server::new(Ied::from_scl(EMPTY, None).unwrap(), &ServerConfig::default());
+        server.start().unwrap();
+        let core = Arc::downgrade(&server.core.0);
+        let handle = server.handle();
+        drop(server);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(core.upgrade().is_some(), "a handle still needs it");
+        drop(handle);
+        for _ in 0..200 {
+            if core.strong_count() == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the timer thread is still running");
+    }
+
+    /// A peer that vanished without closing is found by the system, which has to be asked to.
+    #[test]
+    fn an_accepted_connection_is_probed() {
+        assert_eq!(ServerConfig::default().keepalive, Some(Duration::from_secs(20)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let cfg = ServerConfig::default();
+        configure_tcp(&mut stream, cfg.stream_timeouts(), cfg.keepalive).unwrap();
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+        assert_eq!(stream.write_timeout().unwrap(), Some(cfg.write_timeout));
     }
 }

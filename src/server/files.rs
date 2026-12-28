@@ -84,27 +84,27 @@ pub struct FileInfo {
     pub modified: Option<String>,
 }
 
+/// An open file: anything that reads and seeks, such as a [`std::fs::File`] or a
+/// [`std::io::Cursor`] over a record held in memory.
+pub trait FileReader: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> FileReader for T {}
+
 /// Where a server's files come from.
 ///
 /// Implement it to serve records out of a database, a ring buffer or a compressed archive;
 /// [`DirectoryStore`] serves a directory, and [`NoFiles`] is the default, because an IED that
 /// has no files should say so rather than expose a filesystem by accident.
-/// The store is read in **ranges**, never whole. A `FileRead` hands a client one chunk at a
-/// time, so a server that reads the whole file to serve the first chunk has made its memory
-/// bound the *file* size rather than the chunk size — and a client that opens a 200 MB
-/// COMTRADE record five times has then allocated a gigabyte of it. `read_at` is the shape
-/// that makes an open cost nothing.
+///
+/// A client's `FileOpen` is one [`FileStore::open`], and every `FileRead` after it reads the next
+/// chunk of that same reader: a file replaced under its name while it is being transferred does
+/// not turn into a mixture of the two, and no more than a chunk of it is ever in memory.
 pub trait FileStore: core::fmt::Debug + Send + Sync {
     /// Files matching `spec` — a directory prefix, or everything when `None`.
     fn list(&self, spec: Option<&str>) -> Vec<FileInfo>;
-    /// What the store knows about one file, or `None` when there is no such file.
-    fn info(&self, path: &str) -> Option<FileInfo>;
-    /// Up to `len` octets of `path` from `offset`.
-    ///
-    /// A short answer means end of file; `None` means there is no such file (any more). The
-    /// caller never asks for more than one `FileRead` carries, so an implementation may read
-    /// exactly what was asked for and nothing else.
-    fn read_at(&self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>>;
+    /// Open `path` for reading, with what the store knows about it, or `None` when there is no
+    /// such file. The size is what the client is promised: a reader that ends before it fails
+    /// the transfer.
+    fn open(&self, path: &str) -> Option<(FileInfo, Box<dyn FileReader>)>;
     /// Delete `path`; `false` when it does not exist or may not be deleted.
     fn delete(&self, path: &str) -> bool {
         let _ = path;
@@ -130,11 +130,7 @@ impl FileStore for NoFiles {
         Vec::new()
     }
 
-    fn info(&self, _path: &str) -> Option<FileInfo> {
-        None
-    }
-
-    fn read_at(&self, _path: &str, _offset: u64, _len: usize) -> Option<Vec<u8>> {
+    fn open(&self, _path: &str) -> Option<(FileInfo, Box<dyn FileReader>)> {
         None
     }
 }
@@ -217,11 +213,21 @@ impl DirectoryStore {
         self
     }
 
-    /// The octets every file under the root takes, bounded the way a listing is.
+    /// The octets every file under the root takes: all of them, however deep or many, and the
+    /// ones still being received, or the limit would not be one.
     fn total_size(&self) -> u64 {
-        let mut all = Vec::new();
-        self.walk(&self.root, &mut all, 0);
-        all.iter().map(|f| u64::from(f.size)).sum()
+        let mut total = 0u64;
+        let mut dirs = alloc::vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                match entry.metadata() {
+                    Ok(meta) if meta.is_dir() => dirs.push(entry.path()),
+                    Ok(meta) if meta.is_file() => total = total.saturating_add(meta.len()),
+                    _ => {}
+                }
+            }
+        }
+        total
     }
 
     /// Resolve a client's path inside the sandbox, or `None`.
@@ -235,28 +241,12 @@ impl DirectoryStore {
         if !is_safe_relative(path) || path.split('/').any(|part| part.starts_with('.')) {
             return None;
         }
-        let joined = self.root.join(path);
-        let real = joined.canonicalize().ok()?;
         let root = self.root.canonicalize().ok()?;
+        let real = root.join(path).canonicalize().ok()?;
         (real.starts_with(&root) && !self.is_hidden(&real)).then_some(real)
     }
 
-    /// The path a client would name a file under the root by.
-    fn relative(&self, path: &std::path::Path) -> Option<String> {
-        let root = self.root.canonicalize().ok()?;
-        let rest = path.strip_prefix(&root).ok()?;
-        let mut out = String::new();
-        for part in rest.components() {
-            let std::path::Component::Normal(name) = part else { return None };
-            if !out.is_empty() {
-                out.push('/');
-            }
-            out.push_str(name.to_str()?);
-        }
-        Some(out)
-    }
-
-    fn walk(&self, dir: &std::path::Path, out: &mut Vec<FileInfo>, depth: usize) {
+    fn walk(&self, root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<FileInfo>, depth: usize) {
         // A directory tree deep enough to recurse into for ever is a directory tree an
         // attacker made, and the answer has to fit one association's memory anyway.
         if depth > 8 || out.len() > 4096 {
@@ -267,78 +257,61 @@ impl DirectoryStore {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
+            // Not followed through a symlink, so nothing outside the root is ever listed.
+            let (path, Ok(meta)) = (entry.path(), entry.metadata()) else { continue };
             if meta.is_dir() {
-                self.walk(&path, out, depth + 1);
-            } else if meta.is_file() {
-                // Only through the sandbox, so a symlink out of the root is not listed even
-                // though it is inside the directory being walked.
-                let Some(real) = path.canonicalize().ok().filter(|p| self.resolve_ok(p)) else { continue };
-                let Some(name) = self.relative(&real) else { continue };
-                out.push(FileInfo { name, size: u32::try_from(meta.len()).unwrap_or(u32::MAX), modified: modified_of(&meta) });
+                self.walk(root, &path, out, depth + 1);
+            } else if meta.is_file() && !self.is_hidden(&path) {
+                out.extend(info_of(root, &path, &meta));
             }
         }
     }
+}
 
-    fn resolve_ok(&self, real: &std::path::Path) -> bool {
-        self.root.canonicalize().is_ok_and(|root| real.starts_with(&root)) && !self.is_hidden(real)
+/// What a client is told about the file at `path`, whose name is relative to `root` (both
+/// canonical).
+#[cfg(feature = "std")]
+fn info_of(root: &std::path::Path, path: &std::path::Path, meta: &std::fs::Metadata) -> Option<FileInfo> {
+    let mut name = String::new();
+    for part in path.strip_prefix(root).ok()?.components() {
+        let std::path::Component::Normal(part) = part else { return None };
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(part.to_str()?);
     }
+    Some(FileInfo { name, size: u32::try_from(meta.len()).unwrap_or(u32::MAX), modified: modified_of(meta) })
 }
 
 #[cfg(feature = "std")]
 impl FileStore for DirectoryStore {
     fn list(&self, spec: Option<&str>) -> Vec<FileInfo> {
+        let Ok(root) = self.root.canonicalize() else { return Vec::new() };
         let start = match spec {
-            None | Some("") => self.root.clone(),
+            None | Some("") => root.clone(),
             Some(prefix) => match self.resolve(prefix) {
                 Some(p) => p,
                 None => return Vec::new(),
             },
         };
         let mut out = Vec::new();
-        if start.is_file() {
-            if let (Ok(meta), Some(name)) = (std::fs::metadata(&start), self.relative(&start)) {
-                out.push(FileInfo { name, size: u32::try_from(meta.len()).unwrap_or(u32::MAX), modified: modified_of(&meta) });
-            }
-        } else {
-            self.walk(&start, &mut out, 0);
+        match std::fs::metadata(&start) {
+            Ok(meta) if meta.is_file() => out.extend(info_of(&root, &start, &meta)),
+            _ => self.walk(&root, &start, &mut out, 0),
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
-    fn info(&self, path: &str) -> Option<FileInfo> {
+    fn open(&self, path: &str) -> Option<(FileInfo, Box<dyn FileReader>)> {
         let real = self.resolve(path)?;
-        let meta = std::fs::metadata(&real).ok()?;
-        if !meta.is_file() {
+        // Asked before opening, because opening a FIFO waits for a writer.
+        if !std::fs::metadata(&real).ok()?.is_file() {
             return None;
         }
-        Some(FileInfo { name: self.relative(&real)?, size: u32::try_from(meta.len()).unwrap_or(u32::MAX), modified: modified_of(&meta) })
-    }
-
-    fn read_at(&self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let real = self.resolve(path)?;
-        if !real.is_file() {
-            return None;
-        }
-        let mut file = std::fs::File::open(real).ok()?;
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        // `len` is one `FileRead` chunk, which the server configures; the buffer is that
-        // size and never the file's, which is the whole point of reading in ranges.
-        let mut buf = alloc::vec![0u8; len];
-        let mut filled = 0usize;
-        while filled < len {
-            match file.read(buf.get_mut(filled..)?) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-        buf.truncate(filled);
-        Some(buf)
+        let file = std::fs::File::open(&real).ok()?;
+        let info = info_of(&self.root.canonicalize().ok()?, &real, &file.metadata().ok()?)?;
+        Some((info, Box::new(file)))
     }
 
     fn delete(&self, path: &str) -> bool {
@@ -459,6 +432,11 @@ impl FileWriter for Incoming {
             let _ = std::fs::remove_file(&self.temp);
         }
         self.done = true;
+        // The client takes the answer for "stored": make the name durable as well, where the
+        // platform lets a directory be opened.
+        if let Some(dir) = self.dest.parent().and_then(|d| std::fs::File::open(d).ok()) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
@@ -525,6 +503,16 @@ mod tests {
         assert!(!is_safe_relative(&"a".repeat(256)));
     }
 
+    fn info(store: &DirectoryStore, path: &str) -> Option<FileInfo> {
+        store.open(path).map(|(info, _)| info)
+    }
+
+    fn content(store: &DirectoryStore, path: &str) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut store.open(path)?.1, &mut out).ok()?;
+        Some(out)
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn a_directory_store_serves_only_what_is_under_its_root() {
@@ -542,15 +530,15 @@ mod tests {
         let store = DirectoryStore::new(&dir);
         let names: Vec<String> = store.list(None).into_iter().map(|f| f.name).collect();
         assert_eq!(names, ["COMTRADE/rec0001.cfg", "top.txt"]);
-        assert_eq!(store.read_at("COMTRADE/rec0001.cfg", 0, 64).as_deref(), Some(&b"STATION,IED1,2013\n"[..]));
-        assert_eq!(store.info("COMTRADE/rec0001.cfg").map(|f| f.size), Some(18));
+        assert_eq!(content(&store, "COMTRADE/rec0001.cfg").as_deref(), Some(&b"STATION,IED1,2013\n"[..]));
+        assert_eq!(info(&store, "COMTRADE/rec0001.cfg").map(|f| f.size), Some(18));
         assert_eq!(store.list(Some("COMTRADE")).len(), 1);
 
         // Every shape of traversal reads as "not found", and never as a different error: a
         // client that can tell the two apart can map the filesystem.
         for escape in ["../outside.txt", "COMTRADE/../../outside.txt", "/etc/hosts", "..%2foutside.txt"] {
-            assert!(store.read_at(escape, 0, 64).is_none(), "`{escape}` escaped the sandbox");
-            assert!(store.info(escape).is_none(), "`{escape}` escaped the sandbox");
+            assert!(content(&store, escape).is_none(), "`{escape}` escaped the sandbox");
+            assert!(info(&store, escape).is_none(), "`{escape}` escaped the sandbox");
             let v = store.list(Some(escape));
             assert!(v.is_empty(), "{v:?}");
         }
@@ -558,46 +546,12 @@ mod tests {
         // to lose.
         assert!(!store.delete("top.txt"));
         assert!(DirectoryStore::new(&dir).writable().delete("top.txt"));
-        assert!(store.read_at("top.txt", 0, 64).is_none());
+        assert!(content(&store, "top.txt").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
         if let Some(p) = &outside {
             let _ = std::fs::remove_file(p);
         }
-    }
-
-    /// A store is read in ranges so that a `FileRead` costs one chunk, not one file. The
-    /// ranges have to tile the file exactly: a short read means end of file and nothing else,
-    /// and an offset past the end is empty rather than an error.
-    #[test]
-    fn a_range_read_tiles_the_file_and_stops_at_its_end() {
-        let dir = std::env::temp_dir().join(alloc::format!("iec61850-ranges-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create");
-        let body: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
-        std::fs::write(dir.join("rec.dat"), &body).expect("write");
-        let store = DirectoryStore::new(&dir);
-
-        assert_eq!(store.info("rec.dat").map(|f| f.size), Some(1000));
-        let mut got = Vec::new();
-        let mut at = 0u64;
-        loop {
-            let chunk = store.read_at("rec.dat", at, 256).expect("read");
-            if chunk.is_empty() {
-                break;
-            }
-            at += chunk.len() as u64;
-            got.extend_from_slice(&chunk);
-        }
-        assert_eq!(got, body, "the ranges reassemble the file exactly");
-        // The last range is short, which is how end-of-file is signalled.
-        assert_eq!(store.read_at("rec.dat", 768, 256).map(|c| c.len()), Some(232));
-        // Past the end is empty, not an error: a client resuming a transfer of a file that
-        // shrank has to get a clean end rather than a fault.
-        assert_eq!(store.read_at("rec.dat", 5000, 256).map(|c| c.len()), Some(0));
-        assert!(store.read_at("missing.dat", 0, 8).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "std")]
@@ -619,10 +573,10 @@ mod tests {
         w.write(b"hello").unwrap();
         // While it is being written, nothing is visible: not the name, not the temporary.
         assert!(store.list(None).is_empty(), "{:?}", store.list(None));
-        assert!(store.info("SETTINGS/a.xml").is_none());
+        assert!(info(&store, "SETTINGS/a.xml").is_none());
         w.write(b"world").unwrap();
         w.commit().unwrap();
-        assert_eq!(store.read_at("SETTINGS/a.xml", 0, 64).as_deref(), Some(&b"helloworld"[..]));
+        assert_eq!(content(&store, "SETTINGS/a.xml").as_deref(), Some(&b"helloworld"[..]));
 
         let mut w = store.create("SETTINGS/b.xml").expect("create");
         w.write(b"partial").unwrap();

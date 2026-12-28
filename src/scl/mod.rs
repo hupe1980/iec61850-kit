@@ -39,7 +39,7 @@ use crate::common::MacAddr;
 use crate::common::{Error, Fc, OptFlds, Result, TrgOps};
 use crate::model::{
     AccessPoint, BType, DataAttribute, DataObject, DataSet, Diagnostic, DiagnosticCode, EnumType, ExtRef, Fcda, GseAddress, GseControl, IedModel, Log,
-    LogControl, LogicalDevice, LogicalNode, OsiAddress, ReportControl, ServiceType, SettingControl, SmvAddress, SmvControl,
+    LogControl, LogicalDevice, LogicalNode, OsiAddress, ReportControl, ServiceType, SettingControl, SmvAddress, SmvControl, SmvOpts,
 };
 
 /// How to load.
@@ -93,10 +93,17 @@ impl<'x> Scl<'x> {
 
     /// Load one IED with options.
     pub fn model_with(&self, ied_name: Option<&str>, options: LoadOptions) -> Result<IedModel> {
+        let ied = children(self.root(), "IED").find(|n| ied_name.is_none_or(|want| n.attribute("name") == Some(want))).ok_or(Error::NotFound("IED"))?;
+        self.load(ied, options, &mut { MAX_NODES })
+    }
+
+    /// Load one `IED` element, spending at most [`MAX_NODES`] of `budget`.
+    fn load(&self, ied: Node<'_, 'x>, options: LoadOptions, budget: &mut usize) -> Result<IedModel> {
         let root = self.root();
-        let ied = children(root, "IED").find(|n| ied_name.is_none_or(|want| n.attribute("name") == Some(want))).ok_or(Error::NotFound("IED"))?;
         let name = ied.attribute("name").ok_or_else(|| scl_err("IED without name"))?;
-        let mut loader = Loader { t: Templates::collect(root), comm: Communication::default(), diags: Vec::new(), strict: options.strict, ied: name };
+        let allowed = (*budget).min(MAX_NODES);
+        let mut loader =
+            Loader { t: Templates::collect(root), comm: Communication::default(), diags: Vec::new(), strict: options.strict, ied: name, budget: allowed };
         loader.collect_communication(root)?;
 
         let mut logical_devices = Vec::new();
@@ -112,6 +119,7 @@ impl<'x> Scl<'x> {
                 }
             }
         }
+        *budget = budget.saturating_sub(allowed - loader.budget);
         Ok(IedModel {
             name: String::from(name),
             manufacturer: ied.attribute("manufacturer").map(String::from),
@@ -125,9 +133,15 @@ impl<'x> Scl<'x> {
         })
     }
 
-    /// Every IED in the document, loaded leniently.
+    /// Every named IED in the document, loaded leniently, in document order.
     pub fn models(&self) -> Result<Vec<IedModel>> {
-        self.ied_names().iter().map(|n| self.model(Some(n))).collect()
+        let mut budget = self.document_budget();
+        children(self.root(), "IED").filter(|n| n.attribute("name").is_some()).map(|n| self.load(n, LoadOptions::default(), &mut budget)).collect()
+    }
+
+    /// What all the models of one document may expand to together: a file earns its size.
+    fn document_budget(&self) -> usize {
+        MAX_NODES.saturating_add(self.doc.input_text().len())
     }
 }
 
@@ -174,51 +188,6 @@ fn child<'a, 'i>(n: Node<'a, 'i>, local: &'static str) -> Option<Node<'a, 'i>> {
     children(n, local).next()
 }
 
-/// `TrgOps`, with the schema's own defaults — every flag false except `gi`, which is **true**
-/// unless the file says otherwise (`SCL_IED.xsd` `tTrgOps` ✅).
-fn trg_ops(control: Node<'_, '_>) -> TrgOps {
-    let t = child(control, "TrgOps");
-    let flag = |name: &str, default: bool| t.map_or(default, |t| attr_bool(t, name, default));
-    TrgOps::NONE
-        .with_data_change(flag("dchg", false))
-        .with_quality_change(flag("qchg", false))
-        .with_data_update(flag("dupd", false))
-        .with_integrity(flag("period", false))
-        .with_general_interrogation(flag("gi", true))
-}
-
-/// `OptFields`, with the schema's own defaults — every flag false except `bufOvfl`, which is
-/// **true** unless the file says otherwise (`SCL_IED.xsd` `agOptFields` ✅).
-///
-/// `segmentation` has no SCL attribute in these schema versions: whether a server segments a
-/// report is a property of the server's PDU size, not of the engineering, so it is not read
-/// here and is decided when a report is built.
-fn opt_fields(control: Node<'_, '_>) -> OptFlds {
-    let o = child(control, "OptFields");
-    let flag = |name: &str, default: bool| o.map_or(default, |o| attr_bool(o, name, default));
-    OptFlds::NONE
-        .with_sequence_number(flag("seqNum", false))
-        .with_report_time_stamp(flag("timeStamp", false))
-        .with_reason_for_inclusion(flag("reasonCode", false))
-        .with_data_set_name(flag("dataSet", false))
-        .with_data_reference(flag("dataRef", false))
-        .with_buffer_overflow(flag("bufOvfl", true))
-        .with_entry_id(flag("entryID", false))
-        .with_conf_revision(flag("configRef", false))
-}
-
-fn attr_u32(n: Node<'_, '_>, name: &str, default: u32) -> u32 {
-    n.attribute(name).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
-}
-
-fn attr_bool(n: Node<'_, '_>, name: &str, default: bool) -> bool {
-    match n.attribute(name) {
-        Some("true") => true,
-        Some("false") => false,
-        _ => default,
-    }
-}
-
 const MAX_TYPE_DEPTH: usize = 16;
 
 /// The largest `count` this loader will expand into an array.
@@ -229,6 +198,14 @@ const MAX_TYPE_DEPTH: usize = 16;
 /// sampled-value data set to a few hundred entries — and a file above it is a mistake or an
 /// attack, either way answered with a diagnostic rather than an allocation.
 pub const MAX_ARRAY: u32 = 4096;
+
+/// The most data objects and attributes one IED's type templates may expand to.
+///
+/// A template is written once and used by name, so a file of two kilobytes can describe
+/// millions of them. The largest real devices stay well below a hundred thousand; past the limit
+/// loading fails, because half a model is not a model. Loading every IED of a document shares
+/// one such limit plus one node per byte of the file.
+pub const MAX_NODES: usize = 1_000_000;
 
 struct Templates<'a, 'i> {
     lns: HashMap<&'a str, Node<'a, 'i>>,
@@ -284,6 +261,8 @@ struct Loader<'a, 'i> {
     diags: Vec<Diagnostic>,
     strict: bool,
     ied: &'a str,
+    /// Data objects and attributes that may still be created.
+    budget: usize,
 }
 
 impl<'a, 'i> Loader<'a, 'i> {
@@ -295,6 +274,119 @@ impl<'a, 'i> Loader<'a, 'i> {
         }
         self.diags.push(d);
         Ok(())
+    }
+
+    /// Account for one data object or attribute.
+    fn spend(&mut self) -> Result<()> {
+        self.budget = self.budget.checked_sub(1).ok_or_else(|| {
+            scl_err(alloc::format!(
+                "the type templates of IED `{}` expand to more than {MAX_NODES} data objects and attributes, or the document's to more than its share",
+                self.ied
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// An `xs:boolean` attribute, which may be written `true`, `false`, `1` or `0`.
+    fn boolean(&mut self, at: &str, n: Node<'_, '_>, name: &str, default: bool) -> Result<bool> {
+        match n.attribute(name).map(str::trim) {
+            None => Ok(default),
+            Some("true" | "1") => Ok(true),
+            Some("false" | "0") => Ok(false),
+            Some(other) => {
+                self.diag(DiagnosticCode::BadValue, String::from(at), alloc::format!("{name}=\"{other}\" is not a boolean; read as {default}"))?;
+                Ok(default)
+            }
+        }
+    }
+
+    /// An `xs:unsignedInt` attribute.
+    fn unsigned(&mut self, at: &str, n: Node<'_, '_>, name: &str, default: u32) -> Result<u32> {
+        let Some(text) = n.attribute(name).map(str::trim) else { return Ok(default) };
+        if let Ok(v) = text.parse() {
+            return Ok(v);
+        }
+        self.diag(DiagnosticCode::BadValue, String::from(at), alloc::format!("{name}=\"{text}\" is not an unsigned number; read as {default}"))?;
+        Ok(default)
+    }
+
+    /// `TrgOps`, with the schema's own defaults — every flag false except `gi`, which is
+    /// **true** unless the file says otherwise (`SCL_IED.xsd` `tTrgOps` ✅).
+    fn trg_ops(&mut self, at: &str, control: Node<'_, '_>) -> Result<TrgOps> {
+        let Some(t) = child(control, "TrgOps") else { return Ok(TrgOps::NONE.with_general_interrogation(true)) };
+        Ok(TrgOps::NONE
+            .with_data_change(self.boolean(at, t, "dchg", false)?)
+            .with_quality_change(self.boolean(at, t, "qchg", false)?)
+            .with_data_update(self.boolean(at, t, "dupd", false)?)
+            .with_integrity(self.boolean(at, t, "period", false)?)
+            .with_general_interrogation(self.boolean(at, t, "gi", true)?))
+    }
+
+    /// `OptFields`, with the schema's own defaults — every flag false except `bufOvfl`, which
+    /// is **true** unless the file says otherwise (`SCL_IED.xsd` `agOptFields` ✅).
+    ///
+    /// `segmentation` has no SCL attribute in these schema versions: whether a server segments
+    /// a report is a property of the server's PDU size, not of the engineering, so it is not
+    /// read here and is decided when a report is built.
+    fn opt_fields(&mut self, at: &str, control: Node<'_, '_>) -> Result<OptFlds> {
+        let Some(o) = child(control, "OptFields") else { return Ok(OptFlds::NONE.with_buffer_overflow(true)) };
+        Ok(OptFlds::NONE
+            .with_sequence_number(self.boolean(at, o, "seqNum", false)?)
+            .with_report_time_stamp(self.boolean(at, o, "timeStamp", false)?)
+            .with_reason_for_inclusion(self.boolean(at, o, "reasonCode", false)?)
+            .with_data_set_name(self.boolean(at, o, "dataSet", false)?)
+            .with_data_reference(self.boolean(at, o, "dataRef", false)?)
+            .with_buffer_overflow(self.boolean(at, o, "bufOvfl", true)?)
+            .with_entry_id(self.boolean(at, o, "entryID", false)?)
+            .with_conf_revision(self.boolean(at, o, "configRef", false)?))
+    }
+
+    /// `SmvOpts`; every flag defaults to false (`SCL_IED.xsd` `agSmvOpts` ✅).
+    fn smv_opts(&mut self, at: &str, control: Node<'_, '_>) -> Result<SmvOpts> {
+        let Some(o) = child(control, "SmvOpts") else { return Ok(SmvOpts::default()) };
+        Ok(SmvOpts {
+            refresh_time: self.boolean(at, o, "refreshTime", false)?,
+            sample_rate: self.boolean(at, o, "sampleRate", false)?,
+            data_set: self.boolean(at, o, "dataSet", false)?,
+            security: self.boolean(at, o, "security", false)?,
+            timestamp: self.boolean(at, o, "timestamp", false)?,
+            synch_source_id: self.boolean(at, o, "synchSourceId", false)?,
+        })
+    }
+
+    /// `MAC-Address`, `APPID`, `VLAN-ID` and `VLAN-PRIORITY`; `None` without a usable first two.
+    fn address_params(&mut self, at: &str, addr: Node<'_, '_>) -> Result<Option<(MacAddr, u16, u16, u8)>> {
+        let mut mac = None;
+        let mut appid = None;
+        let mut vlan_id = 0u16;
+        let mut vlan_priority = 4u8;
+        for p in children(addr, "P") {
+            let text = p.text().unwrap_or("").trim();
+            match p.attribute("type") {
+                Some("MAC-Address") => mac = MacAddr::parse(text).ok(),
+                Some("APPID") => appid = u16::from_str_radix(text, 16).ok(),
+                Some("VLAN-ID") if !text.is_empty() => match u16::from_str_radix(text, 16) {
+                    Ok(id) if id <= 0xFFF => vlan_id = id,
+                    _ => self.diag(
+                        DiagnosticCode::BadAddress,
+                        String::from(at),
+                        alloc::format!("VLAN-ID `{text}` is not three hexadecimal digits; read as 000"),
+                    )?,
+                },
+                Some("VLAN-PRIORITY") if !text.is_empty() => match text.parse() {
+                    Ok(priority) if priority <= 7 => vlan_priority = priority,
+                    _ => {
+                        self.diag(
+                            DiagnosticCode::BadAddress,
+                            String::from(at),
+                            alloc::format!("VLAN-PRIORITY `{text}` is not a digit from 0 to 7; read as 4"),
+                        )?;
+                    }
+                },
+                _ => {}
+            }
+        }
+        Ok(mac.zip(appid).map(|(mac, appid)| (mac, appid, vlan_id, vlan_priority)))
     }
 
     fn collect_communication(&mut self, root: Node<'a, 'i>) -> Result<()> {
@@ -319,7 +411,7 @@ impl<'a, 'i> Loader<'a, 'i> {
                         self.diag(DiagnosticCode::BadAddress, at, String::from("GSE without Address"))?;
                         continue;
                     };
-                    let Some((mac, appid, vlan_id, vlan_priority)) = address_params(addr) else {
+                    let Some((mac, appid, vlan_id, vlan_priority)) = self.address_params(&at, addr)? else {
                         self.diag(DiagnosticCode::BadAddress, at, String::from("Address without a valid MAC-Address and APPID"))?;
                         continue;
                     };
@@ -337,7 +429,7 @@ impl<'a, 'i> Loader<'a, 'i> {
                         self.diag(DiagnosticCode::BadAddress, at, String::from("SMV without Address"))?;
                         continue;
                     };
-                    let Some((mac, appid, vlan_id, vlan_priority)) = address_params(addr) else {
+                    let Some((mac, appid, vlan_id, vlan_priority)) = self.address_params(&at, addr)? else {
                         self.diag(DiagnosticCode::BadAddress, at, String::from("Address without a valid MAC-Address and APPID"))?;
                         continue;
                     };
@@ -431,12 +523,13 @@ impl<'a, 'i> Loader<'a, 'i> {
                 self.diag(DiagnosticCode::MissingAttribute, at.clone(), String::from("GSEControl without name"))?;
                 continue;
             };
+            let cb_at = alloc::format!("{at}.{gname}");
             gse_controls.push(GseControl {
                 name: String::from(gname),
                 dat_set: g.attribute("datSet").map(String::from),
-                conf_rev: attr_u32(g, "confRev", 1),
+                conf_rev: self.unsigned(&cb_at, g, "confRev", 1)?,
                 go_id: g.attribute("appID").map(String::from),
-                fixed_offs: attr_bool(g, "fixedOffs", false),
+                fixed_offs: self.boolean(&cb_at, g, "fixedOffs", false)?,
                 address: self.comm.gse.get(&(String::from(ld_inst), String::from(gname))).cloned(),
             });
         }
@@ -447,15 +540,17 @@ impl<'a, 'i> Loader<'a, 'i> {
                 self.diag(DiagnosticCode::MissingAttribute, at.clone(), String::from("SampledValueControl without name"))?;
                 continue;
             };
+            let cb_at = alloc::format!("{at}.{sname}");
             smv_controls.push(SmvControl {
                 name: String::from(sname),
                 smv_id: String::from(s.attribute("smvID").unwrap_or("")),
                 dat_set: s.attribute("datSet").map(String::from),
-                conf_rev: attr_u32(s, "confRev", 1),
-                smp_rate: attr_u32(s, "smpRate", 80),
-                nof_asdu: attr_u32(s, "nofASDU", 1),
+                conf_rev: self.unsigned(&cb_at, s, "confRev", 1)?,
+                smp_rate: self.unsigned(&cb_at, s, "smpRate", 80)?,
+                nof_asdu: self.unsigned(&cb_at, s, "nofASDU", 1)?,
                 smp_mod: String::from(s.attribute("smpMod").unwrap_or("SmpPerPeriod")),
-                multicast: attr_bool(s, "multicast", true),
+                multicast: self.boolean(&cb_at, s, "multicast", true)?,
+                opts: self.smv_opts(&cb_at, s)?,
                 address: self.comm.smv.get(&(String::from(ld_inst), String::from(sname))).cloned(),
             });
         }
@@ -466,18 +561,22 @@ impl<'a, 'i> Loader<'a, 'i> {
                 self.diag(DiagnosticCode::MissingAttribute, at.clone(), String::from("ReportControl without name"))?;
                 continue;
             };
+            let cb_at = alloc::format!("{at}.{rname}");
             report_controls.push(ReportControl {
                 name: String::from(rname),
                 dat_set: r.attribute("datSet").map(String::from),
-                conf_rev: attr_u32(r, "confRev", 1),
-                buffered: attr_bool(r, "buffered", false),
+                conf_rev: self.unsigned(&cb_at, r, "confRev", 1)?,
+                buffered: self.boolean(&cb_at, r, "buffered", false)?,
                 rpt_id: r.attribute("rptID").map(String::from),
-                buf_time_ms: attr_u32(r, "bufTime", 0),
-                intg_pd_ms: attr_u32(r, "intgPd", 0),
-                max_instances: child(r, "RptEnabled").map_or(1, |e| attr_u32(e, "max", 1)),
-                indexed: attr_bool(r, "indexed", true),
-                trg_ops: trg_ops(r),
-                opt_flds: opt_fields(r),
+                buf_time_ms: self.unsigned(&cb_at, r, "bufTime", 0)?,
+                intg_pd_ms: self.unsigned(&cb_at, r, "intgPd", 0)?,
+                max_instances: match child(r, "RptEnabled") {
+                    Some(e) => self.unsigned(&cb_at, e, "max", 1)?,
+                    None => 1,
+                },
+                indexed: self.boolean(&cb_at, r, "indexed", true)?,
+                trg_ops: self.trg_ops(&cb_at, r)?,
+                opt_flds: self.opt_fields(&cb_at, r)?,
             });
         }
 
@@ -487,16 +586,17 @@ impl<'a, 'i> Loader<'a, 'i> {
                 self.diag(DiagnosticCode::MissingAttribute, at.clone(), String::from("LogControl without name or logName"))?;
                 continue;
             };
+            let cb_at = alloc::format!("{at}.{lname}");
             log_controls.push(LogControl {
                 name: String::from(lname),
                 dat_set: l.attribute("datSet").map(String::from),
                 log_name: String::from(log_name),
                 log_ld_inst: l.attribute("ldInst").map(String::from),
-                log_ena: attr_bool(l, "logEna", true),
-                reason_code: attr_bool(l, "reasonCode", true),
-                buf_time_ms: attr_u32(l, "bufTime", 0),
-                intg_pd_ms: attr_u32(l, "intgPd", 0),
-                trg_ops: trg_ops(l),
+                log_ena: self.boolean(&cb_at, l, "logEna", true)?,
+                reason_code: self.boolean(&cb_at, l, "reasonCode", true)?,
+                buf_time_ms: self.unsigned(&cb_at, l, "bufTime", 0)?,
+                intg_pd_ms: self.unsigned(&cb_at, l, "intgPd", 0)?,
+                trg_ops: self.trg_ops(&cb_at, l)?,
             });
         }
 
@@ -504,11 +604,17 @@ impl<'a, 'i> Loader<'a, 'i> {
         let logs: Vec<Log> = children(n, "Log").map(|l| Log { name: String::from(l.attribute("name").unwrap_or("")) }).collect();
 
         // `SettingControl` is an LN0 element and there is at most one.
-        let setting_control = child(n, "SettingControl").map(|sc| SettingControl {
-            num_of_sgs: attr_u32(sc, "numOfSGs", 1).max(1),
-            act_sg: attr_u32(sc, "actSG", 1).max(1),
-            resv_tms: sc.attribute("resvTms").and_then(|v| v.parse().ok()),
-        });
+        let setting_control = match child(n, "SettingControl") {
+            Some(sc) => {
+                let cb_at = alloc::format!("{at}.SettingControl");
+                Some(SettingControl {
+                    num_of_sgs: self.unsigned(&cb_at, sc, "numOfSGs", 1)?.max(1),
+                    act_sg: self.unsigned(&cb_at, sc, "actSG", 1)?.max(1),
+                    resv_tms: sc.attribute("resvTms").and_then(|v| v.parse().ok()),
+                })
+            }
+            None => None,
+        };
 
         // `Inputs/ExtRef`: what this logical node subscribes to. Real files carry entries
         // that are only half-bound (an operator has picked the signal but not the source
@@ -625,6 +731,7 @@ impl<'a, 'i> Loader<'a, 'i> {
     }
 
     fn data_object(&mut self, at: &str, name: &str, type_id: &str, count: Option<u32>, depth: usize) -> Result<Option<DataObject>> {
+        self.spend()?;
         let here = alloc::format!("{at}.{name}");
         if depth > MAX_TYPE_DEPTH {
             self.diag(DiagnosticCode::NestingTooDeep, here, String::from("SDO nesting deeper than 16"))?;
@@ -666,7 +773,8 @@ impl<'a, 'i> Loader<'a, 'i> {
         }))
     }
 
-    fn data_attribute(&mut self, at: &str, n: Node<'a, 'i>, inherited_fc: Option<Fc>, depth: usize) -> Result<Option<DataAttribute>> {
+    fn data_attribute(&mut self, at: &str, n: Node<'a, 'i>, inherited: Option<(Fc, TrgOps)>, depth: usize) -> Result<Option<DataAttribute>> {
+        self.spend()?;
         let Some(name) = n.attribute("name") else {
             self.diag(DiagnosticCode::MissingAttribute, String::from(at), String::from("DA/BDA without name"))?;
             return Ok(None);
@@ -676,7 +784,14 @@ impl<'a, 'i> Loader<'a, 'i> {
             self.diag(DiagnosticCode::NestingTooDeep, here, String::from("Struct nesting deeper than 16"))?;
             return Ok(None);
         }
-        let fc = match (n.attribute("fc").map(|f| (f, Fc::parse(f))), inherited_fc) {
+        let trg_ops = inherited.map_or_else(
+            || {
+                let flag = |name| matches!(n.attribute(name), Some("true" | "1"));
+                TrgOps::NONE.with_data_change(flag("dchg")).with_quality_change(flag("qchg")).with_data_update(flag("dupd"))
+            },
+            |(_, trg_ops)| trg_ops,
+        );
+        let fc = match (n.attribute("fc").map(|f| (f, Fc::parse(f))), inherited.map(|(fc, _)| fc)) {
             (Some((_, Some(fc))), _) | (None, Some(fc)) => fc,
             (Some((f, None)), _) => {
                 self.diag(DiagnosticCode::UnknownFc, here, alloc::format!("unknown fc `{f}`"))?;
@@ -694,7 +809,7 @@ impl<'a, 'i> Loader<'a, 'i> {
         if btype == BType::Struct {
             if let Some(dat) = type_id.as_deref().and_then(|tid| self.t.das.get(tid).copied()) {
                 for b in children(dat, "BDA") {
-                    if let Some(bda) = self.data_attribute(&here, b, Some(fc), depth + 1)? {
+                    if let Some(bda) = self.data_attribute(&here, b, Some((fc, trg_ops)), depth + 1)? {
                         children_out.push(bda);
                     }
                 }
@@ -704,7 +819,7 @@ impl<'a, 'i> Loader<'a, 'i> {
             }
         }
         let count = self.array_count(&here, n, depth)?;
-        Ok(Some(DataAttribute { name: String::from(name), fc, btype, type_id, children: children_out, value, group_values: Vec::new(), count }))
+        Ok(Some(DataAttribute { name: String::from(name), fc, btype, type_id, children: children_out, value, group_values: Vec::new(), count, trg_ops }))
     }
 
     /// The `count` of a `DA`, `BDA` or `SDO`, resolved to a number.
@@ -833,24 +948,6 @@ fn hex_octets(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn address_params(addr: Node<'_, '_>) -> Option<(MacAddr, u16, u16, u8)> {
-    let mut mac = None;
-    let mut appid = None;
-    let mut vlan_id = 0u16;
-    let mut vlan_priority = 4u8;
-    for p in children(addr, "P") {
-        let text = p.text().unwrap_or("").trim();
-        match p.attribute("type") {
-            Some("MAC-Address") => mac = MacAddr::parse(text).ok(),
-            Some("APPID") => appid = u16::from_str_radix(text, 16).ok(),
-            Some("VLAN-ID") => vlan_id = u16::from_str_radix(text, 16).unwrap_or(0),
-            Some("VLAN-PRIORITY") => vlan_priority = text.parse().unwrap_or(4),
-            _ => {}
-        }
-    }
-    Some((mac?, appid?, vlan_id, vlan_priority))
-}
-
 /// A process-bus stream one IED subscribes to, resolved from the `ExtRef`s that name it.
 ///
 /// Everything a subscriber needs is here: the multicast address and APPID come from the
@@ -952,15 +1049,24 @@ impl Scl<'_> {
     /// Only the publishers this IED actually names are loaded, and each of them once.
     pub fn subscriptions(&self, ied_name: &str, nominal_hz: u32) -> Result<Subscriptions> {
         let subscriber = self.model(Some(ied_name))?;
+        let mut budget = self.document_budget();
         let mut publishers: Vec<(String, Option<IedModel>)> = Vec::new();
         for (_, _, x) in subscriber.ext_refs() {
-            let Some(name) = x.ied_name.as_deref() else { continue };
+            let Some(name) = publisher_name(x, ied_name) else { continue };
             if !publishers.iter().any(|(n, _)| n == name) {
-                publishers.push((String::from(name), self.model(Some(name)).ok()));
+                let node = children(self.root(), "IED").find(|n| n.attribute("name") == Some(name));
+                let model = node.map(|n| self.load(n, LoadOptions::default(), &mut budget)).transpose()?;
+                publishers.push((String::from(name), model));
             }
         }
         Ok(resolve(&subscriber, |name| publishers.iter().find(|(n, _)| n == name).and_then(|(_, m)| m.as_ref()), nominal_hz))
     }
+}
+
+/// The IED an `ExtRef` of `subscriber` receives from: `@` is the schema's spelling of "this
+/// one" ✅ (`tIEDNameOrRelative`).
+fn publisher_name<'r>(x: &'r ExtRef, subscriber: &'r str) -> Option<&'r str> {
+    x.ied_name.as_deref().map(|name| if name == "@" { subscriber } else { name })
 }
 
 /// Resolve one IED's `ExtRef`s against publisher models `lookup` hands back.
@@ -973,7 +1079,7 @@ pub(crate) fn resolve<'m>(subscriber: &IedModel, lookup: impl Fn(&str) -> Option
     for (ld, ln, x) in subscriber.ext_refs() {
         let at = alloc::format!("{}/{}/{}", subscriber.name, ld.inst, ln.name);
         // No publisher named: an input that has been given a place but not a source.
-        let Some(publisher) = x.ied_name.as_deref() else { continue };
+        let Some(publisher) = publisher_name(x, &subscriber.name) else { continue };
         let Some(model) = lookup(publisher) else {
             out.unresolved.push(unresolved(at, alloc::format!("ExtRef names IED `{publisher}`, which is not in this file")));
             continue;
@@ -1328,6 +1434,18 @@ mod tests {
         assert_eq!(cfg.header.appid, 0x4001);
         assert!(crate::proto::sv::Publisher::new(cfg).is_ok(), "the derived profile must encode");
 
+        // `SmvOpts` adds what the file alone can supply, and nothing that needs a clock.
+        let opts = ICD.replace(
+            "smpMod=\"SmpPerPeriod\"/>",
+            "smpMod=\"SmpPerPeriod\"><SmvOpts dataSet=\"true\" sampleRate=\"1\" refreshTime=\"true\"/></SampledValueControl>",
+        );
+        let asked = IedModel::from_scl(&opts, Some("IED1")).unwrap();
+        let cfg = asked.sv_publisher_config("IED1LD0/LLN0.msvcb01", MacAddr::default(), 50).unwrap();
+        assert_eq!(cfg.dat_set.as_deref(), Some("IED1LD0/LLN0$PhsMeas1"));
+        assert_eq!((cfg.profile.smp_mod, cfg.profile.smp_rate), (None, Some(80)));
+        assert!(!cfg.refr_tm, "a time nobody has set");
+        assert!(asked.smv_control("IED1LD0/LLN0.msvcb01").unwrap().2.opts.refresh_time);
+
         let stream = m.sv_stream_config("IED1LD0/LLN0.msvcb01", 50).unwrap();
         assert_eq!((stream.samples_per_second, stream.expected_conf_rev), (4000, Some(1)));
         assert_eq!(stream.key.sv_id, "IED1MU01");
@@ -1588,5 +1706,84 @@ mod tests {
         assert_eq!(oper.children.iter().find(|a| a.name == "ctlNum").and_then(|a| a.value.as_deref()), Some("7"));
         // And an object with no `ctlModel` at all is not one that can be controlled.
         assert_eq!(model.control_model("IED1LD0/LLN0.Mod"), None);
+    }
+
+    #[test]
+    fn a_type_graph_that_expands_without_end_is_refused() {
+        // Fourteen types of three members each: 1.8 KB of text, 3¹⁴ data objects.
+        let types: Vec<String> = (0..14)
+            .map(|level| {
+                let next = level + 1;
+                let members: Vec<String> = (0..3).map(|m| alloc::format!("<SDO name=\"s{m}\" type=\"level{next}\"/>")).collect();
+                alloc::format!("<DOType id=\"level{level}\" cdc=\"X\">{}</DOType>", members.concat())
+            })
+            .collect();
+        let types = types.concat();
+        let xml = alloc::format!(
+            "<SCL><IED name=\"A\"><AccessPoint name=\"P\"><Server><LDevice inst=\"L\"><LN0 lnClass=\"LLN0\" inst=\"\" lnType=\"T\"/></LDevice></Server>\
+             </AccessPoint></IED><DataTypeTemplates><LNodeType id=\"T\" lnClass=\"LLN0\"><DO name=\"Mod\" type=\"level0\"/></LNodeType>{types}</DataTypeTemplates></SCL>"
+        );
+        let e = IedModel::from_scl(&xml, None).unwrap_err();
+        assert!(alloc::format!("{e}").contains("expand"), "{e}");
+        // The limit covers the document too: IEDs that share one type may not each spend a
+        // model's worth of memory.
+        let bounded = xml.replace("<DOType id=\"level11\" cdc=\"X\">", "<DOType id=\"level11\" cdc=\"X\"/><DOType id=\"unused\" cdc=\"X\">");
+        let ied = bounded.get(bounded.find("<IED").unwrap()..bounded.find("</IED>").unwrap() + 6).unwrap();
+        let five: String = (0..5).map(|i| ied.replace("\"A\"", &alloc::format!("\"A{i}\""))).collect();
+        let many = bounded.replace(ied, &five);
+        let scl = Scl::parse(&many).unwrap();
+        assert!(scl.model(Some("A4")).is_ok(), "each of them is within its own limit");
+        assert!(scl.models().is_err());
+    }
+
+    #[test]
+    fn a_boolean_may_be_written_as_a_digit_and_nothing_else_is_guessed() {
+        let digits = ICD
+            .replace("confRev=\"2\" buffered=\"true\"", "confRev=\"2\" buffered=\"1\"")
+            .replace("<TrgOps dchg=\"true\" qchg=\"true\" period=\"true\"/>", "<TrgOps dchg=\" 1 \" qchg=\"1\" period=\"1\" gi=\"0\"/>")
+            .replace("indexed=\"false\"", "indexed=\"0\"");
+        assert_ne!(digits, ICD);
+        let m = IedModel::from_scl(&digits, Some("IED1")).unwrap();
+        let ln = &m.logical_devices[0].logical_nodes[0];
+        let (brcb, urcb) = (&ln.report_controls[0], &ln.report_controls[1]);
+        assert!(brcb.buffered && !urcb.indexed);
+        assert!(brcb.trg_ops.data_change() && brcb.trg_ops.quality_change() && brcb.trg_ops.integrity() && !brcb.trg_ops.general_interrogation());
+        let clean = IedModel::from_scl(ICD, Some("IED1")).unwrap().diagnostics.len();
+        assert_eq!(m.diagnostics.len(), clean);
+
+        for wrong in [ICD.replace("buffered=\"true\"", "buffered=\"yes\""), ICD.replace("bufTime=\"50\"", "bufTime=\"50ms\"")] {
+            let m = IedModel::from_scl(&wrong, Some("IED1")).unwrap();
+            assert_eq!(m.diagnostics.len(), clean + 1, "{:?}", m.diagnostics);
+        }
+    }
+
+    #[test]
+    fn a_vlan_that_is_not_one_is_a_diagnostic() {
+        let clean = IedModel::from_scl(ICD, Some("IED1")).unwrap().diagnostics.len();
+        for (from, to) in [
+            (
+                "<P type=\"VLAN-PRIORITY\">4</P>\n          </Address>\n          <MinTime",
+                "<P type=\"VLAN-PRIORITY\">9</P>\n          </Address>\n          <MinTime",
+            ),
+            ("0005</P>\n            <P type=\"VLAN-ID\">001</P>", "0005</P>\n            <P type=\"VLAN-ID\">XYZ</P>"),
+            ("0005</P>\n            <P type=\"VLAN-ID\">001</P>", "0005</P>\n            <P type=\"VLAN-ID\">1FFF</P>"),
+        ] {
+            let wrong = ICD.replace(from, to);
+            assert_ne!(wrong, ICD);
+            let m = IedModel::from_scl(&wrong, Some("IED1")).unwrap();
+            assert_eq!(m.diagnostics.len(), clean + 1, "{to}: {:?}", m.diagnostics);
+            assert!(m.diagnostics.iter().any(|d| d.code == DiagnosticCode::BadAddress && d.message.contains("VLAN")), "{:?}", m.diagnostics);
+        }
+    }
+
+    #[test]
+    fn an_input_from_the_own_ied_resolves() {
+        let own = ICD.replace(
+            "<SettingControl",
+            "<Inputs><ExtRef iedName=\"@\" ldInst=\"LD0\" lnClass=\"PTRC\" lnInst=\"1\" doName=\"Tr\" daName=\"general\" srcLDInst=\"LD0\" srcCBName=\"gcbTrip\"/></Inputs><SettingControl",
+        );
+        let subs = subscriptions(&own, "IED1", 50).unwrap();
+        assert_eq!(subs.unresolved, []);
+        assert_eq!((subs.goose.len(), subs.goose[0].publisher.as_str()), (1, "IED1"));
     }
 }

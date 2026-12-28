@@ -52,7 +52,12 @@ pub struct Control<'c, S = std::net::TcpStream> {
     origin: Origin,
     check: Check,
     test: bool,
+    /// The number the caller fixed, used for every command.
+    pinned_ctl_num: Option<u8>,
+    /// The number of the sequence in progress.
     ctl_num: Option<u8>,
+    /// A select has been issued and the operate that follows continues its sequence.
+    selected: bool,
     oper_tm: Option<UtcTime>,
     issued_at: Option<UtcTime>,
     timeout: Duration,
@@ -83,7 +88,9 @@ impl<S: std::io::Read + std::io::Write> Client<S> {
             origin: Origin::new(OriginCategory::RemoteControl, "iec61850-kit"),
             check: Check::NONE,
             test: false,
+            pinned_ctl_num: None,
             ctl_num: None,
+            selected: false,
             oper_tm: None,
             issued_at: None,
             timeout,
@@ -131,7 +138,7 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
     /// Use this `ctlNum` instead of the client's running counter.
     #[must_use]
     pub const fn ctl_num(mut self, ctl_num: u8) -> Self {
-        self.ctl_num = Some(ctl_num);
+        self.pinned_ctl_num = Some(ctl_num);
         self
     }
 
@@ -166,14 +173,14 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
     /// `CommandTermination`; a negative one becomes an [`Error::ControlRejected`] carrying
     /// the `AddCause`, because "the write succeeded" is not what the caller asked.
     pub fn execute(&mut self, value: &Value) -> Result<Option<CommandTermination>> {
-        let model = self.resolved_model();
+        let model = self.resolved_model()?;
         if matches!(model, ControlModel::StatusOnly) {
             // A status-only object has no `Oper` to write to. Saying so here costs no round
             // trip and names the actual problem, where the server's answer would be a bare
             // "object does not exist" against a reference that plainly does.
             return Err(Error::ControlRejected { add_cause: AddCause::NotSupported.to_code() });
         }
-        let ctl_num = self.take_ctl_num();
+        let ctl_num = self.new_ctl_num();
         if model.needs_select() {
             if model.select_carries_value() {
                 self.write_control("SBOw", &self.request(value.clone(), ctl_num), false)?;
@@ -186,10 +193,9 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
             return Ok(None);
         }
         let timeout = self.timeout;
-        // Matched by `ctlNum`: a client with two commands in flight gets two terminations,
-        // and handing the second command's answer to the first is how a tool reports that a
-        // breaker closed when it was a different breaker.
-        match self.client.next_termination_for(ctl_num, timeout)? {
+        // Matched by object and `ctlNum`: handing another command's answer to this one is how
+        // a tool reports that a breaker closed when it was a different breaker.
+        match self.client.next_termination_for(&self.base, ctl_num, timeout)? {
             Some(CommandTermination::Negative { error, request }) => {
                 let add_cause = error.add_cause.to_code();
                 let _ = request;
@@ -205,28 +211,36 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
     /// Returns whether the server granted the reservation. A server grants it by answering
     /// with a non-empty string and refuses by answering with an empty one.
     pub fn select(&mut self) -> Result<bool> {
-        self.select_inner()
+        self.new_ctl_num();
+        self.selected = self.select_inner()?;
+        Ok(self.selected)
     }
 
     /// `SelectWithValue` — write `SBOw`, for a control model with enhanced security.
     pub fn select_with_value(&mut self, value: &Value) -> Result<()> {
-        let ctl_num = self.take_ctl_num();
-        self.write_control("SBOw", &self.request(value.clone(), ctl_num), false)
+        let ctl_num = self.new_ctl_num();
+        self.write_control("SBOw", &self.request(value.clone(), ctl_num), false)?;
+        self.selected = true;
+        Ok(())
     }
 
     /// `Operate` — write `Oper`, without doing anything the model might also require.
+    ///
+    /// After a select it continues that sequence, with the same `ctlNum`; otherwise it is a
+    /// command of its own.
     pub fn operate(&mut self, value: &Value) -> Result<()> {
-        let ctl_num = self.take_ctl_num();
+        let ctl_num = if core::mem::take(&mut self.selected) { self.current_or_new() } else { self.new_ctl_num() };
         self.write_control("Oper", &self.request(value.clone(), ctl_num), false)
     }
 
     /// `Cancel` — release a selection, or abandon a time-activated operate.
     ///
     /// The structure is an `Oper` without its `Check`, and it must carry the **same**
-    /// `ctlNum` as the command it cancels — so pass the one that was used, rather than
-    /// letting the counter advance.
+    /// `ctlNum` as the command it cancels: this one's, or the one set with
+    /// [`Control::ctl_num`] when the command was issued elsewhere.
     pub fn cancel(&mut self, value: &Value) -> Result<()> {
-        let ctl_num = self.take_ctl_num();
+        self.selected = false;
+        let ctl_num = self.current_or_new();
         self.write_control("Cancel", &self.request(value.clone(), ctl_num), true)
     }
 
@@ -238,16 +252,15 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
     /// The control model to act on: what the caller stated, or what the server says.
     ///
     /// Read once and remembered, so a `select` followed by an `operate` costs one lookup and
-    /// not two. A server that does not publish `ctlModel` at all — the attribute is optional
-    /// under `CF` — leaves `DirectNormal`, which is what this did unconditionally before and
-    /// is the only assumption left.
-    fn resolved_model(&mut self) -> ControlModel {
+    /// not two. If it cannot be read, that is the error: assuming direct control would report
+    /// success for an enhanced-security command whose refusal arrives a moment later.
+    fn resolved_model(&mut self) -> Result<ControlModel> {
         if let Some(m) = self.model {
-            return m;
+            return Ok(m);
         }
-        let m = self.client.read_control_model(&self.object).unwrap_or(ControlModel::DirectNormal);
+        let m = self.client.read_control_model(&self.object)?;
         self.model = Some(m);
-        m
+        Ok(m)
     }
 
     fn select_inner(&mut self) -> Result<bool> {
@@ -266,7 +279,7 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
             ctl_val,
             oper_tm: self.oper_tm,
             origin: self.origin.clone(),
-            ctl_num,
+            ctl_num: Some(ctl_num),
             t: self.issued_at.unwrap_or_else(host_time),
             test: self.test,
             check: self.check,
@@ -276,11 +289,11 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
     fn write_control(&mut self, attribute: &str, request: &ControlRequest, cancel: bool) -> Result<()> {
         let reference = alloc::format!("{}${attribute}", self.base);
         let value = if cancel { request.to_cancel_value() } else { request.to_value() };
-        let writes = alloc::vec![(reference, value)];
-        match self.client.write_many(&writes)?.into_iter().next() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(e)) => Err(self.reason_for(request.ctl_num, e)),
-            None => Err(Error::InvalidValue("empty Write response")),
+        let ctl_num = request.ctl_num.unwrap_or(0);
+        self.client.discard_terminations(&self.base, ctl_num);
+        match self.client.write_named(&[(reference, value)]) {
+            Err(e @ Error::DataAccess(_)) => Err(self.reason_for(ctl_num, e)),
+            other => other,
         }
     }
 
@@ -292,7 +305,7 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
     /// something an operator can act on. The wait is short because the error is already on
     /// the wire when the failed response arrives; if none comes, the access error stands.
     fn reason_for(&mut self, ctl_num: u8, fallback: Error) -> Error {
-        let waited = self.client.next_termination_for(ctl_num, Duration::from_millis(500));
+        let waited = self.client.next_termination_for(&self.base, ctl_num, Duration::from_millis(500));
         match waited {
             Ok(Some(t)) => match t.add_cause() {
                 Some(cause) => Error::ControlRejected { add_cause: cause.to_code() },
@@ -302,13 +315,16 @@ impl<S: std::io::Read + std::io::Write> Control<'_, S> {
         }
     }
 
-    fn take_ctl_num(&mut self) -> u8 {
-        if let Some(n) = self.ctl_num {
-            return n;
-        }
-        let n = self.client.next_ctl_num();
+    /// Start a sequence: the number the caller fixed, or the client's next one.
+    fn new_ctl_num(&mut self) -> u8 {
+        let n = self.pinned_ctl_num.unwrap_or_else(|| self.client.next_ctl_num());
         self.ctl_num = Some(n);
         n
+    }
+
+    /// Continue the sequence in progress, or start one.
+    fn current_or_new(&mut self) -> u8 {
+        self.pinned_ctl_num.or(self.ctl_num).unwrap_or_else(|| self.new_ctl_num())
     }
 }
 
@@ -354,7 +370,7 @@ mod tests {
             ctl_val: Value::Boolean(true),
             oper_tm: None,
             origin: Origin::new(OriginCategory::BayControl, "x"),
-            ctl_num: 3,
+            ctl_num: Some(3),
             t: UtcTime::default(),
             test: false,
             check: Check::BOTH,
@@ -363,6 +379,6 @@ mod tests {
         let cancel = r.to_cancel_value();
         assert_eq!(oper.members().map(<[Value]>::len), Some(6));
         assert_eq!(cancel.members().map(<[Value]>::len), Some(5));
-        assert_eq!(ControlRequest::from_value(&cancel).unwrap().ctl_num, 3, "the same sequence number as the command it cancels");
+        assert_eq!(ControlRequest::from_value(&cancel).unwrap().ctl_num, Some(3), "the same sequence number as the command it cancels");
     }
 }

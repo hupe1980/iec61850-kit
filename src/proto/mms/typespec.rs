@@ -108,6 +108,18 @@ pub enum TypeSpec {
 const FLOATING_POINT: u32 = 7;
 
 impl TypeSpec {
+    /// The type of one part of this one: an array element, a named component, or a path of both.
+    pub fn select(&self, path: &[crate::common::Selector<'_>]) -> Option<&TypeSpec> {
+        use crate::common::Selector;
+        path.iter().try_fold(self, |at, step| match (at, step) {
+            (TypeSpec::Array { elements, element_type, .. }, Selector::Index(i)) if i < elements => Some(&**element_type),
+            (TypeSpec::Structure { components, .. }, Selector::Component(name)) => {
+                components.iter().find(|c| c.name.as_deref() == Some(*name)).map(|c| &c.type_spec)
+            }
+            _ => None,
+        })
+    }
+
     /// Decode one `TypeSpecification`.
     pub fn parse(t: &Tlv<'_>, limits: &Limits) -> Result<TypeSpec> {
         TypeSpec::parse_depth(t, limits, 0)

@@ -1,7 +1,10 @@
 +++
-title = "Verification"
-description = "How iec61850-kit is tested: vendor captures re-encoded byte for byte, Wireshark and three other stacks as external oracles, adversarial simulation, fuzzing — and what is not proven."
+title = "How iec61850-kit is tested"
+description = "Interoperability with five other IEC 61850 stacks, Wireshark dissection, vendor captures, simulation and fuzzing, and what is not proven."
 weight = 70
+
+[extra]
+nav_title = "Verification"
 +++
 
 ## Vendor captures, re-encoded exactly
@@ -66,15 +69,40 @@ too-old `tshark` a failure.
 
 [wireshark#19580]: https://gitlab.com/wireshark/wireshark/-/issues/19580
 
-## Three other stacks, in both roles
+## Five other stacks, in both roles
 
-`tests/interop.rs` runs this crate against three implementations it did not write. Each is a
-container image built from a pinned, checksum-verified release, so the suite needs nothing but
-Docker; GPL code runs as an external process and is never linked.
+Two suites run this crate against implementations it did not write. Both need nothing but
+Docker; GPL code runs as an external process and is never linked. Where a peer deviates and how
+the tests cope is listed in
+[`tests/interop/PEERS.md`](https://github.com/hupe1980/iec61850-kit/blob/main/tests/interop/PEERS.md).
+
+### One table of scenarios for all five
+
+`tests/interop_fabric.rs` pulls the images of
+[iec61850-interop](https://github.com/otfabric/iec61850-interop) v1.8.1 by digest and runs the
+same scenarios against each: association, directories, typed reads, a setting write, the
+direct, select-before-operate and enhanced-security controls, a report on general
+interrogation, a data set, and a second association that takes over the first one's report block.
+
+| Peer | Version | Their client → this server | This client → their server | GOOSE and SV on Ethernet | R-GOOSE, R-SV over UDP |
+|---|---|---|---|---|---|
+| libiec61850 (C) | 1.6.3 | pass | pass | pass, both directions (below) | pass, both directions |
+| dscsystems go-iec61850 (Go) | 0.12.0 | pass | pass | pass, both directions | pass, both directions |
+| IEC61850bean (Java) | 1.9.0 | pass | pass, except `SBOw` and `Conclude`: its server refuses the first and cannot decode the second | not offered | not offered |
+| csp0924 `iec61850-*` (Rust) | 0.4.0 + 1 commit | pass | pass | pass, both directions | not offered |
+| cB-Sigma iec61850 and iec61850-sim (Go) | 0.1.0 | pass | pass | GOOSE: pass, both directions | not offered |
+
+The Ethernet runs send an invalid and a questionable sample, and the subscriber has to tell them
+apart. In the UDP runs every second message is signed with a wrong key, and the peer has to refuse it.
+
+### Three of them in depth
+
+`tests/interop.rs` builds its peers from pinned, checksum-verified releases and drives their own
+example programs.
 
 | Peer | Direction | What it checks |
 |---|---|---|
-| [libiec61850](https://github.com/mz-automation/libiec61850) 1.6.2.1 (C) | their client → this server | `Identify`, the sorted namespace, structured reads, type discovery; all four control models with their terminations; reports with GI and integrity; `SetFile`; their log client against both log stores |
+| [libiec61850](https://github.com/mz-automation/libiec61850) 1.6.3 (C) | their client → this server | `Identify`, the sorted namespace, structured reads, type discovery; all four control models with their terminations; reports with GI and integrity; `SetFile`; their log client against both log stores |
 | | this client → their server | `Status`, directories, reads, types, data sets, reporting, control, both log queries |
 | | both directions | an array element read as one element, at four depths |
 | | GOOSE, both directions | their publisher → this subscriber; this publisher → their subscriber, judged valid |
@@ -84,11 +112,10 @@ Docker; GPL code runs as an external process and is never linked.
 | | this client → their server | directories, reads, type discovery |
 
 The process-bus runs put `ied` and libiec61850 on one Docker network, each with a raw socket on
-its own interface. Each disagreement with a peer, and whose it is, is recorded in
-`tests/interop/PEERS.md` in the repository.
+its own interface.
 
-Run it with `cargo test --all-features --test interop`. Without Docker the tests skip by name;
-`IEC61850_REQUIRE_INTEROP=1`, set in CI, turns the skip into a failure.
+Run both with `cargo test --all-features --test interop --test interop_fabric`. Without Docker
+the tests skip by name; `IEC61850_REQUIRE_INTEROP=1`, set in CI, turns the skip into a failure.
 
 ## Adversarial simulation
 
@@ -112,12 +139,13 @@ focused tests of its own.
 
 ## Fuzzing
 
-Thirteen `cargo-fuzz` targets, each run for 60 seconds in CI:
+Fourteen `cargo-fuzz` targets, each run for 60 seconds in CI:
 
 | Target | Exercises |
 |---|---|
 | `goose_frame` | frame → PDU → owned → re-encode → decode, plus the subscriber and its timers |
 | `sv_frame` | the sampled-value decode path and the multi-stream subscriber |
+| `rsession` | the routable session layer: nothing unsigned is taken for signed, and what is read re-encodes to itself |
 | `sv_publisher` | arbitrary samples and counters through template patching, on both template layouts, decoded back field by field |
 | `ber_data` | every accessor on every TLV, plus a `Value` round trip |
 | `scl_load` | the SCL loader on arbitrary bytes |
@@ -190,8 +218,8 @@ before allocating. Event queues are bounded and count what they drop.
 
 CI runs `rustfmt`, `clippy` with warnings denied, a `no_std` build for
 `thumbv7em-none-eabihf`, the MSRV (1.90) check, and a build and doctest of every feature on its
-own — `std`, `goose`, `sv`, `mms`, `scl`, `pcap`, `client`, `server`, `log-redb`, `net`, `cli` — and with none.
-Documentation is built with warnings denied on the all-features build docs.rs serves.
+own — `std`, `goose`, `sv`, `routable`, `mms`, `scl`, `pcap`, `client`, `server`, `log-redb`, `net`,
+`cli` — and with none. Documentation is built with warnings denied on the all-features build docs.rs serves.
 
 The blocking MMS stream test uses a verified rustls connection to identify the IED, read
 the report owner and receive an unsolicited report. It exercises application-managed TLS.
@@ -200,9 +228,8 @@ the report owner and receive an unsolicited report. It exercises application-man
 
 - **No conformance certificate.** IEC 61850-10 test procedures, run by UCAIug-accredited
   laboratories, have not been applied.
-- **Peer coverage.** libiec61850, IEC61850bean and csp0924's crates agree with this
-  crate on the scenarios above; a vendor IED may still differ. csp0924's server is covered for
-  browse and read only, because it does not take control blocks from the SCL file.
+- **Peer coverage.** Five open-source stacks agree with this crate on the scenarios above; a
+  vendor IED may still differ.
 - **Some rules come from secondary sources.** The IEC standards are paywalled; where a rule is
   taken from a public preview, a Wireshark dissector, an open-source implementation or a paper,
   the source code says so. The IEC 62351-6 layer-2 authentication extension (§8.2.2) and the

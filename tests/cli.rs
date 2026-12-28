@@ -889,3 +889,385 @@ fn an_analogue_setpoint_is_operated_from_the_shell() {
     let read = run(&["mms", "read", &addr, "WPPPLANT/WAPC1.WSpt.mxVal.f", "--fc", "MX"]);
     assert!(read.stdout.contains("= 6000000"), "{}", read.stdout);
 }
+
+// --- Exit codes, usage errors, pipes and durations -----------------------------------------------
+
+fn exit_code(args: &[&str]) -> i32 {
+    Command::new(ied()).args(args).output().expect("run ied").status.code().expect("an exit code, not a signal")
+}
+
+#[test]
+fn the_exit_code_tells_a_wrong_command_line_from_a_refused_operation() {
+    let (dir, file) = scratch_file("exit", EDIT_FIXTURE);
+    assert_eq!(exit_code(&["--version"]), 0);
+    assert_eq!(exit_code(&["pcap", "info", "/nonexistent.pcap"]), 1);
+    assert_eq!(exit_code(&["scl", "edit", &file, "rename-ied", "Ghost", "X"]), 1);
+    for wrong in [
+        &["nonsense"][..],
+        &["mms", "nonsense"],
+        &["mms", "read", "127.0.0.1:1"],
+        &["mms", "read", "127.0.0.1:1", "IED1LD0/LLN0.Beh.stVal", "--nope"],
+        &["mms", "write", "127.0.0.1:1", "IED1LD0/LLN0.Beh.stVal", "1"],
+        &["mms", "write", "127.0.0.1:1", "IED1LD0/LLN0.Beh.stVal", "x", "--fc", "SP", "--type", "int"],
+        &["pcap", "info"],
+        &["pcap", "info", "--nope"],
+        &["pcap", "info", "a.pcap", "b.pcap"],
+        &["scl", "validate", &file, "--edition", "3"],
+        &["scl", "show", &file, "Pub", "extra"],
+        &["scl", "edit", &file],
+        &["scl", "edit", &file, "rename-ied", "Pub"],
+        &["scl", "edit", &file, "nonsense"],
+        &["sv", "monitor"],
+        &["mu", "--frames", "3"],
+        &["mu", "x.pcap", "--profile", "nope"],
+        &["goose", "publish"],
+        &["sim", &file, "--port", "x"],
+    ] {
+        assert_eq!(exit_code(wrong), 2, "{wrong:?}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_usage_error_names_what_is_missing_and_shows_that_command_only() {
+    let o = run(&["mms", "read", "10.0.0.5"]);
+    assert!(o.stderr.starts_with("ied: missing <REF>"), "{}", o.stderr);
+    assert!(o.stderr.contains("ied mms read <HOST[:PORT]> <REF>"), "{}", o.stderr);
+    assert!(!o.stderr.contains("mms write") && !o.stderr.contains("sv monitor"), "{}", o.stderr);
+    assert!(o.stderr.lines().count() < 12, "{}", o.stderr);
+    // An option where an argument belongs is a missing argument, not a reference called `--fc`.
+    let o = run(&["mms", "read", "10.0.0.5", "--fc", "MX"]);
+    assert!(o.stderr.starts_with("ied: missing <REF>"), "{}", o.stderr);
+    let o = run(&["mms", "tariff", "10.0.0.5", "LD0/FSCH1", "1", "2"]);
+    assert!(o.stderr.starts_with("ied: missing <UNIT>"), "{}", o.stderr);
+    let o = run(&["mms", "raed", "10.0.0.5"]);
+    assert!(o.stderr.contains("unknown command `mms raed") && o.stderr.contains("mms read"), "{}", o.stderr);
+    assert!(!o.stderr.contains("sv monitor"), "{}", o.stderr);
+}
+
+#[test]
+fn a_duration_that_is_not_one_is_a_usage_error() {
+    for bad in ["-1", "nan", "inf", "1e300", "99999999999", "x"] {
+        for args in [
+            &["goose", "sniff", "--iface", "none0", "--duration", bad][..],
+            &["sv", "monitor", "--iface", "none0", "--duration", bad],
+            &["goose", "publish", "--iface", "none0", "--scd", "x", "--gocb", "a/b.c", "--duration", bad],
+            &["mms", "report", "127.0.0.1:1", "--seconds", bad],
+            &["mms", "identify", "127.0.0.1:1", "--timeout", bad],
+        ] {
+            let out = Command::new(ied()).args(args).output().expect("run ied");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_reader_that_stops_reading_ends_the_command_quietly() {
+    let dir = tempdir("pipe");
+    let path = dir.join("long.pcap");
+    let one = goose_frames();
+    // Well over what a pipe buffers, so the write is certain to fail.
+    let frames: Vec<Vec<u8>> = (0..3000).map(|i| one[i % one.len()].clone()).collect();
+    common::write_pcap(&path, &frames);
+    let mut child = Command::new(ied())
+        .args(["goose", "sniff", path.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- What the sniffers count ---------------------------------------------------------------------
+
+/// A classic pcap with a timestamp per frame, in microseconds.
+fn write_pcap_at(path: &std::path::Path, frames: &[(u64, Vec<u8>)]) {
+    let mut out = Vec::new();
+    for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    for (micros, f) in frames {
+        for word in [(micros / 1_000_000) as u32, (micros % 1_000_000) as u32, f.len() as u32, f.len() as u32] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(f);
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn frames_the_sniffers_cannot_parse_are_counted() {
+    let dir = tempdir("badlen");
+    let path = dir.join("bad.pcap");
+    let file = path.to_str().unwrap();
+    // The APDU length in the header runs past the end of the frame.
+    let mut bad = goose_frames()[0].clone();
+    let at = bad.windows(2).position(|w| w == [0x88, 0xB8]).unwrap() + 4;
+    bad[at] = 0x7F;
+    common::write_pcap(&path, &[goose_frames()[0].clone(), bad]);
+    let o = run(&["goose", "sniff", file]);
+    assert!(o.stdout.contains("1 GOOSE frames in 1 stream(s), 1 malformed"), "{}", o.stdout);
+
+    assert!(run(&["mu", file, "--frames", "5"]).ok);
+    let mut frames: Vec<Vec<u8>> = common::read_pcap(&path).into_iter().map(|(_, f)| f).collect();
+    let at = frames[4].windows(2).position(|w| w == [0x88, 0xBA]).unwrap() + 4;
+    frames[4][at] = 0x7F;
+    common::write_pcap(&path, &frames);
+    let o = run(&["sv", "monitor", file]);
+    assert!(o.stdout.contains("1 malformed frame"), "{}", o.stdout);
+    // Nothing but malformed frames is not the same as nothing.
+    common::write_pcap(&path, &frames[4..]);
+    let o = run(&["sv", "monitor", file]);
+    assert!(o.stdout.contains("1 malformed frame"), "{}", o.stdout);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Whoever is on the LAN chooses the names in a frame. None may move the cursor, clear the screen
+/// or start a line of its own on the operator's terminal.
+#[test]
+fn a_name_from_the_wire_cannot_drive_the_terminal() {
+    let dir = tempdir("escape");
+    let path = dir.join("escape.pcap");
+    let mut frame = goose_frames()[0].clone();
+    let at = frame.windows(4).position(|w| w == b"$GO$").expect("a gocbRef");
+    frame[at - 4..at + 4].copy_from_slice(b"\n\x1b[2K\r\x07$");
+    common::write_pcap(&path, &[frame]);
+    for json in [&[][..], &["--json"]] {
+        let o = run(&[&["goose", "sniff", path.to_str().unwrap()], json].concat());
+        assert!(o.ok && !o.stdout.chars().any(|c| c.is_control() && c != '\n'), "{:?}", o.stdout);
+        assert!(!o.stdout.lines().any(|l| l.starts_with('[') || l.starts_with("\\u{1b}")), "{:?}", o.stdout);
+        assert!(o.stdout.contains("[2K"), "{:?}", o.stdout);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_capture_whose_clock_steps_back_is_still_read() {
+    let dir = tempdir("back");
+    let path = dir.join("back.pcap");
+    let file = path.to_str().unwrap();
+    let f = goose_frames();
+    write_pcap_at(&path, &[(5_000_000, f[0].clone()), (4_999_000, f[1].clone())]);
+    let o = run(&["goose", "sniff", file]);
+    assert!(o.ok && o.stdout.contains("-1.000ms"), "{}{}", o.stdout, o.stderr);
+
+    assert!(run(&["mu", file, "--frames", "4"]).ok);
+    let frames: Vec<(u64, Vec<u8>)> = common::read_pcap(&path).into_iter().enumerate().map(|(i, (_, f))| (9_000_000 - i as u64 * 1000, f)).collect();
+    write_pcap_at(&path, &frames);
+    let o = run(&["sv", "monitor", file]);
+    assert!(o.ok && o.stdout.contains("frames=4"), "{}{}", o.stdout, o.stderr);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn events_that_are_not_shown_are_counted() {
+    let dir = tempdir("events");
+    let path = dir.join("gaps.pcap");
+    let scd = dir.join("mu.scd");
+    std::fs::write(&scd, MU_SCD).unwrap();
+    let file = path.to_str().unwrap();
+    assert!(run(&["mu", file, "--frames", "90"]).ok);
+    // Every third frame missing: 29 gaps, and one event for the clock.
+    let kept: Vec<Vec<u8>> = common::read_pcap(&path).into_iter().enumerate().filter(|(i, _)| i % 3 != 2).map(|(_, (_, f))| f).collect();
+    common::write_pcap(&path, &kept);
+    for extra in [&[][..], &["--scd", scd.to_str().unwrap()]] {
+        let args: Vec<&str> = ["sv", "monitor", file].iter().chain(extra).copied().collect();
+        let o = run(&args);
+        let shown = o.stdout.lines().filter(|l| l.contains("Gap {")).count();
+        assert!(o.stdout.contains("gaps=29") && shown < 29, "{}", o.stdout);
+        assert!(o.stdout.contains("further event(s) not shown"), "{}", o.stdout);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An Ethernet frame with one TCP segment in it.
+fn tcp(src: (u8, u16), dst: (u8, u16), seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![2, 0, 0, 0, 0, dst.0, 2, 0, 0, 0, 0, src.0, 0x08, 0x00];
+    f.extend_from_slice(&[0x45, 0]);
+    f.extend_from_slice(&((40 + payload.len()) as u16).to_be_bytes());
+    f.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, src.0, 10, 0, 0, dst.0]);
+    f.extend_from_slice(&src.1.to_be_bytes());
+    f.extend_from_slice(&dst.1.to_be_bytes());
+    f.extend_from_slice(&seq.to_be_bytes());
+    f.extend_from_slice(&[0, 0, 0, 0, 0x50, flags, 0xFF, 0xFF, 0, 0, 0, 0]);
+    f.extend_from_slice(payload);
+    f
+}
+
+/// A COTP connection request in its TPKT.
+const CONNECTION_REQUEST: [u8; 22] = [3, 0, 0, 22, 17, 0xE0, 0, 0, 0, 1, 0, 0xC0, 1, 10, 0xC1, 2, 0, 1, 0xC2, 2, 0, 1];
+
+#[test]
+fn mms_sniff_keeps_connections_apart() {
+    const SYN: u8 = 2;
+    let dir = tempdir("tcp");
+    let path = dir.join("mix.pcap");
+    let (one, two, server, web) = ((1, 40_001), (2, 40_002), (9, 102), (9, 80));
+    let (head, tail) = CONNECTION_REQUEST.split_at(9);
+    let frames = [
+        tcp(one, server, 99, SYN, &[]),
+        tcp(two, server, u32::MAX - 4, SYN, &[]),
+        // Two requests, each cut in half, interleaved; and a web server on the same host.
+        tcp(one, server, 100, 0x18, head),
+        tcp((3, 40_003), web, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n"),
+        tcp(web, (3, 40_003), 1, 0x18, b"HTTP/1.1 200 OK\r\n\r\n"),
+        tcp(two, server, u32::MAX - 3, 0x18, head),
+        // A retransmission, then one that overlaps what is new.
+        tcp(one, server, 100, 0x18, head),
+        tcp(one, server, 100, 0x18, &CONNECTION_REQUEST),
+        // The other sequence number has wrapped by now.
+        tcp(two, server, 5, 0x18, tail),
+    ];
+    common::write_pcap(&path, &frames);
+    let o = run(&["mms", "sniff", path.to_str().unwrap()]);
+    assert!(o.ok, "{}", o.stderr);
+    assert_eq!(o.stdout.matches("COTP CR").count(), 2, "{}", o.stdout);
+    assert!(!o.stdout.contains("not a TPKT stream") && !o.stdout.contains("did not decode") && !o.stdout.contains("missing"), "{}", o.stdout);
+
+    // A segment the capture lost costs what was in it, not the rest of the connection.
+    let frames = [tcp(one, server, 100, 0x18, head), tcp(one, server, 500, 0x18, &CONNECTION_REQUEST), tcp(one, server, 522, 0x18, &CONNECTION_REQUEST)];
+    common::write_pcap(&path, &frames);
+    let o = run(&["mms", "sniff", path.to_str().unwrap()]);
+    assert_eq!(o.stdout.matches("COTP CR").count(), 2, "{}", o.stdout);
+    assert!(o.stdout.contains("1 gap(s)"), "{}", o.stdout);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_generated_stream_says_how_it_is_synchronized() {
+    let dir = tempdir("synch");
+    let path = dir.join("mu.pcap");
+    let file = path.to_str().unwrap();
+    for (synch, shown) in [(None, "Global"), (Some("local"), "Local"), (Some("none"), "None")] {
+        let mut args = vec!["mu", file, "--frames", "4"];
+        args.extend(synch.iter().flat_map(|s| ["--synch", s]));
+        assert!(run(&args).ok, "{args:?}");
+        let o = run(&["sv", "monitor", file]);
+        assert!(o.stdout.contains(&format!("smpSynch=Some({shown})")), "{}", o.stdout);
+    }
+    // 4800 samples a second is not a whole number of nanoseconds; the error must not add up.
+    assert!(run(&["mu", file, "--profile", "f4800s2", "--frames", "2401"]).ok);
+    let frames = common::read_pcap(&path);
+    assert_eq!(frames[2400].0 - frames[0].0, 1_000_000_000);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- `--json` ------------------------------------------------------------------------------------
+
+/// Read one JSON value and return what follows it. Strict: anything else panics.
+fn json_value(s: &str) -> &str {
+    let list = |mut rest: &'_ str, close: char, keyed: bool| -> usize {
+        let whole = rest.len();
+        if let Some(r) = rest.strip_prefix(close) {
+            return whole - r.len();
+        }
+        loop {
+            if keyed {
+                assert!(rest.starts_with('"'), "a key: {rest}");
+                rest = json_value(rest).strip_prefix(':').expect("a colon");
+            }
+            rest = json_value(rest);
+            if let Some(r) = rest.strip_prefix(close) {
+                return whole - r.len();
+            }
+            rest = rest.strip_prefix(',').unwrap_or_else(|| panic!("a comma: {rest}"));
+        }
+    };
+    match s.chars().next().expect("a value") {
+        '{' => &s[1 + list(&s[1..], '}', true)..],
+        '[' => &s[1 + list(&s[1..], ']', false)..],
+        '"' => {
+            let mut escaped = false;
+            for (i, c) in s.char_indices().skip(1) {
+                assert!(c >= ' ', "a raw control character: {s:?}");
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => return &s[i + 1..],
+                    _ => {}
+                }
+            }
+            panic!("an unterminated string: {s}")
+        }
+        _ => {
+            let end = s.find([',', '}', ']']).unwrap_or(s.len());
+            let word = &s[..end];
+            assert!(matches!(word, "true" | "false" | "null") || (word.parse::<f64>().is_ok() && !word.contains(['n', 'N', '+'])), "a literal: {word}");
+            &s[end..]
+        }
+    }
+}
+
+/// Run with `--json`; every line of standard output must be one object with a `type` first.
+fn json_lines(args: &[&str]) -> Vec<String> {
+    let args: Vec<&str> = args.iter().copied().chain(["--json"]).collect();
+    let o = run(&args);
+    let lines: Vec<String> = o.stdout.lines().map(String::from).collect();
+    assert!(!lines.is_empty(), "{args:?}: {}", o.stderr);
+    for l in &lines {
+        assert!(l.starts_with("{\"type\":\""), "{args:?}: {l}");
+        assert_eq!(json_value(l), "", "{args:?}: {l}");
+    }
+    lines
+}
+
+fn of_type<'a>(lines: &'a [String], kind: &str) -> Vec<&'a String> {
+    lines.iter().filter(|l| l.starts_with(&format!("{{\"type\":\"{kind}\""))).collect()
+}
+
+#[test]
+fn json_output_of_the_sniffers() {
+    let dir = tempdir("json");
+    let path = dir.join("a.pcap");
+    let file = path.to_str().unwrap();
+    let f = goose_frames();
+    common::write_pcap(&path, &[f[0].clone(), f[1].clone(), f[0].clone()]);
+    let lines = json_lines(&["goose", "sniff", file]);
+    assert_eq!(of_type(&lines, "frame").len(), 3, "{lines:?}");
+    assert!(of_type(&lines, "event").iter().any(|l| l.contains("Replay")), "{lines:?}");
+    assert!(of_type(&lines, "stream")[0].contains("\"replays\":1"), "{lines:?}");
+    assert!(of_type(&lines, "summary")[0].contains("\"frames\":3"), "{lines:?}");
+
+    let scd = dir.join("mu.scd");
+    std::fs::write(&scd, MU_SCD).unwrap();
+    assert!(run(&["mu", file, "--frames", "20"]).ok);
+    let lines = json_lines(&["sv", "monitor", file]);
+    assert!(of_type(&lines, "stream")[0].contains("\"sv_id\":\"MU01\""), "{lines:?}");
+    let lines = json_lines(&["sv", "monitor", file, "--scd", scd.to_str().unwrap()]);
+    let stream = of_type(&lines, "stream")[0];
+    assert!(stream.contains("\"name\":\"LD0/TCTR1.AmpSv.instMag.i\"") && stream.contains("\"validity\":\"good\""), "{stream}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn json_output_of_the_mms_commands() {
+    let lines = json_lines(&["mms", "browse", &common::spawn_mms_server(0)]);
+    assert_eq!(of_type(&lines, "variable").len(), 3, "{lines:?}");
+    assert!(of_type(&lines, "data-set")[0].contains("\"members\":[\"IED1LD0/PTRC1$ST$Tr$general\""), "{lines:?}");
+    let lines = json_lines(&["mms", "read", &common::spawn_mms_server(0), "IED1LD0/MMXU1.TotW.mag.f", "--fc", "MX"]);
+    assert_eq!(lines, ["{\"type\":\"value\",\"reference\":\"IED1LD0/MMXU1.TotW.mag.f\",\"fc\":\"MX\",\"value_type\":\"float32\",\"value\":1.5}"]);
+    let lines = json_lines(&["mms", "report", &common::spawn_mms_server(2), "--seconds", "2"]);
+    assert_eq!(of_type(&lines, "report").len(), 2, "{lines:?}");
+    assert!(of_type(&lines, "summary")[0].contains("\"reports\":2"), "{lines:?}");
+}
+
+#[test]
+fn json_output_of_validation_keeps_the_exit_code() {
+    let (dir, file) = scratch_file("json", &GOOD_ICD.replace("<P type=\"APPID\">0005</P>", "<P type=\"APPID\">4005</P>"));
+    let lines = json_lines(&["scl", "validate", &file]);
+    let finding = of_type(&lines, "finding")[0];
+    assert!(finding.contains("\"severity\":\"error\"") && finding.contains("\"code\":\"AppidOutOfRange\""), "{finding}");
+    assert!(of_type(&lines, "summary")[0].contains("\"errors\":1"), "{lines:?}");
+    assert_eq!(exit_code(&["scl", "validate", &file, "--json"]), 1);
+    // Only where it is documented; anywhere else it would be a promise nothing keeps.
+    let o = run(&["pcap", "info", "x.pcap", "--json"]);
+    assert!(!o.ok && o.stderr.contains("--json"), "{}", o.stderr);
+    assert_eq!(exit_code(&["pcap", "info", "x.pcap", "--json"]), 2);
+    std::fs::remove_dir_all(dir).ok();
+}

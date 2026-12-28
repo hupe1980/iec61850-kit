@@ -8,74 +8,89 @@
 //!   with `RptEnabled max="3"` is *three* blocks — one per client — and why the server has to
 //!   know which association is asking.
 //! - **A block cannot be reconfigured while it is enabled** (IEC 61850-7-2 §17.2). Every write
-//!   but `RptEna`, `GI` and `PurgeBuf` is refused while `RptEna` is true, which is the rule the
-//!   client's "settings first, `RptEna` last" ordering exists for.
-//! - **`BufTm` is a gathering window, not a delay.** Changes that arrive inside it go into the
-//!   *same* report, which is what stops a three-phase trip becoming three reports.
+//!   but `RptEna`, `GI`, `PurgeBuf` and the reservation is refused while `RptEna` is true, which
+//!   is the rule the client's "settings first, `RptEna` last" ordering exists for.
+//! - **`BufTm` is a gathering window, not a delay.** Changes of *different* members that arrive
+//!   inside it go into the same report, which is what stops a three-phase trip becoming three
+//!   reports. A second change of the *same* member closes the window early, so a pulse shorter
+//!   than the window is two reports and not one that shows nothing happened.
 //! - **A buffered block keeps its entries when nobody is listening**, and a client that
 //!   reconnects resumes after the `EntryID` it last saw. That is the whole difference between
 //!   `BR` and `RP`, and it is why `EntryID` is writable.
 //!
-//! The engine is sans-IO like everything else: [`Engine::commit`] takes what changed and the
-//! caller's `now`, and returns the reports to send and who to send them to.
+//! The engine is sans-IO like everything else, and the two kinds of block leave it differently.
+//! An unbuffered report is *pushed*: [`Engine::commit`] and [`Engine::on_timeout`] return it. A
+//! buffered entry waits in the block's buffer and is *pulled* with [`Engine::next_buffered`]
+//! when the association has room for it, so a slow client costs entries (and is told so by
+//! `BufOvfl`) rather than its association, and an entry counts as delivered only once it was
+//! really taken.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::result::Result;
 
 use super::acsi::AssocId;
-use super::ied::{BlockKind, DATA_ACCESS_DENIED, Ied};
-use crate::common::{EntryTime, Instant, OptFlds, ReasonCode, TrgOps};
-use crate::proto::data::Value;
+use super::ied::{BlockKind, DATA_ACCESS_DENIED, DATA_ACCESS_NON_EXISTENT, DATA_ACCESS_VALUE_INVALID, Ied, ServedDataSet, unsigned_of};
+use crate::common::{EntryTime, Fc, Instant, OptFlds, ReasonCode, TrgOps};
+use crate::proto::data::{Typed, Value};
 use crate::proto::mms::report::{Report, ReportEntry};
 use crate::proto::mms::{AccessResult, Mms, ObjectName, Unconfirmed, VariableAccess};
 
 /// How many entries a buffered control block keeps before it starts dropping the oldest.
 ///
 /// SCL says nothing about buffer size — `bufTime` is a window and `RptEnabled max` is a count
-/// of instances — so it is a server setting. Overflow drops the *oldest* entry and raises
+/// of instances — so it is a server setting. Dropping an entry no client has received raises
 /// `BufOvfl` on the next report, which is what tells a client that reconnected that it has a
 /// hole rather than a gap it can resume across.
 pub const DEFAULT_BUFFER: usize = 64;
 
+/// The members a report carries, by their position in the data set, with the value each had
+/// when it was included and why.
+type Members = BTreeMap<usize, (ReasonCode, Value)>;
+
 /// One control block's state.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Rcb {
-    buffered: bool,
+    /// `Some` for a buffered block.
+    buffer: Option<Buffer>,
     /// The association that has `RptEna` set, if any.
     owner: Option<AssocId>,
-    /// Reserved by a client that set `Resv` (unbuffered) or `ResvTms` (buffered) without
-    /// enabling it yet.
+    /// Reserved by a client that set `Resv` (unbuffered) or `ResvTms` (buffered).
     reserved: Option<Reservation>,
-    /// Changes gathered but not yet sent, and why each was included.
-    pending: BTreeMap<String, ReasonCode>,
-    /// When the gathering window closes; `None` when nothing is pending.
-    due: Option<Instant>,
+    /// The open gathering window.
+    window: Option<Window>,
     /// When the next integrity report is due.
     integrity_due: Option<Instant>,
-    /// Entries a buffered block has kept for a client that is not listening.
-    buffer: Vec<Buffered>,
-    /// The next `EntryID`, which is a monotonic counter here.
-    next_entry: u64,
-    /// Whether the buffer dropped anything since the last report went out.
-    overflowed: bool,
-    /// `SqNum` of the next report. Server-owned (a client may not write it) and **reset when the block is
-    /// enabled** (IEC 61850-7-2 §17.2.2), so a client that re-enables a block sees a
+    /// The client asked for a general interrogation that has not been answered yet.
+    gi: bool,
+    /// `SqNum` of the next report. Server-owned (a client may not write it) and **reset when the
+    /// block is enabled** (IEC 61850-7-2 §17.2.2), so a client that re-enables a block sees a
     /// sequence that starts again rather than one that carries a previous client's count.
     seq: u32,
 }
 
-/// A client's claim on a control block it has not enabled.
+/// Changes gathered and not yet reported.
+#[derive(Debug)]
+struct Window {
+    /// When `BufTm` runs out.
+    due: Instant,
+    /// When the first change arrived, which is the time the report carries.
+    opened: EntryTime,
+    members: Members,
+}
+
+/// A client's claim on a control block.
 ///
 /// `Resv` is a boolean and lives only as long as the association that set it. `ResvTms` is a
 /// **time in seconds** ⚠, and the reason it is a time rather than a flag is that it has to
-/// survive the association: a client that loses its link and comes back within the window
-/// finds its buffered block still its own, which is the case the attribute exists for. A
-/// reservation the server never expires is a block one client holds for ever.
-#[derive(Clone, Copy, Debug)]
+/// survive the association: a client that loses its link and comes back within the window finds
+/// its buffered block still its own. It comes back on a *new* association, so what identifies
+/// it is its network address.
+#[derive(Clone, Debug)]
 struct Reservation {
     assoc: AssocId,
+    identity: Vec<u8>,
     /// Seconds the claim outlives the association, from `ResvTms`; `None` for a `Resv`, which
     /// does not outlive it at all.
     linger_secs: Option<u32>,
@@ -83,22 +98,113 @@ struct Reservation {
     until: Option<Instant>,
 }
 
-#[derive(Clone, Debug)]
-struct Buffered {
-    entry_id: u64,
+impl Rcb {
+    /// Whether another client than `assoc`, calling from `identity`, holds this block.
+    fn held_by_other(&self, assoc: AssocId, identity: &[u8]) -> bool {
+        self.owner.is_some_and(|o| o != assoc)
+            || self.reserved.as_ref().is_some_and(|r| r.assoc != assoc && (r.until.is_none() || identity.is_empty() || r.identity != identity))
+    }
+
+    /// Publish which client holds the block, enabled or only reserved, in its `Owner`: the
+    /// first question asked when a second client cannot enable it.
+    fn publish_owner(&self, ied: &mut Ied, block: &str, peers: &BTreeMap<AssocId, Peer>) {
+        let holder = match (self.owner, &self.reserved) {
+            (Some(owner), _) => peers.get(&owner).map(|p| p.identity.clone()),
+            (None, reserved) => reserved.as_ref().map(|r| r.identity.clone()),
+        };
+        ied.put(block, "Owner", Value::OctetString(holder.unwrap_or_default()));
+    }
+
+    /// The client stopped listening. A buffered block keeps what it was gathering as an entry;
+    /// an answer to an interrogation nobody waits for is dropped by both.
+    fn stop(&mut self, capacity: usize) {
+        self.owner = None;
+        self.integrity_due = None;
+        self.gi = false;
+        let window = self.window.take();
+        if let Some(buffer) = &mut self.buffer {
+            if let Some(w) = window {
+                buffer.push(w.opened, w.members, false, capacity);
+            }
+            buffer.entries.retain(|e| !e.gi);
+        }
+    }
+}
+
+/// What a buffered block holds: a ring its `EntryID`s index into, not a queue that empties on
+/// read, so a client may resume from any entry still in it.
+#[derive(Debug, Default)]
+struct Buffer {
+    entries: VecDeque<Entry>,
+    /// The last `EntryID` given out. Zero is no entry.
+    last: u64,
+    /// The last entry delivered; the next one after it goes out next.
+    delivered: u64,
+    /// The newest entry dropped because the buffer was full.
+    evicted: u64,
+    /// Everything up to here was purged on purpose, so its absence is not a loss.
+    purged: u64,
+    /// An entry nobody received was dropped since the last report went out.
+    overflowed: bool,
+}
+
+#[derive(Debug)]
+struct Entry {
+    id: u64,
     at: EntryTime,
-    reasons: BTreeMap<String, ReasonCode>,
-    values: BTreeMap<String, Value>,
+    /// The answer to a general interrogation: it has its place in the order, but it is never
+    /// replayed — the next client did not ask.
+    gi: bool,
+    members: Members,
+}
+
+impl Buffer {
+    fn push(&mut self, at: EntryTime, members: Members, gi: bool, capacity: usize) {
+        if gi {
+            // Only the newest interrogation is worth answering.
+            self.entries.retain(|e| !e.gi);
+        } else if self.entries.iter().filter(|e| !e.gi).count() >= capacity.max(1)
+            && let Some(oldest) = self.entries.iter().position(|e| !e.gi).and_then(|i| self.entries.remove(i))
+        {
+            self.evicted = oldest.id;
+            self.overflowed |= oldest.id > self.delivered;
+        }
+        self.last += 1;
+        self.entries.push_back(Entry { id: self.last, at, gi, members });
+    }
+
+    /// Send next what follows `after`, or everything there is for zero or an identifier this
+    /// buffer never gave out.
+    fn resume(&mut self, after: u64) {
+        let known = after <= self.last;
+        self.delivered = if known { after.max(self.purged) } else { self.purged };
+        self.overflowed = !known || self.evicted > self.delivered;
+    }
+
+    fn purge(&mut self) {
+        self.entries.clear();
+        self.purged = self.last;
+        self.delivered = self.last;
+        self.overflowed = false;
+    }
+}
+
+/// What the engine knows about one association.
+#[derive(Debug, Default)]
+struct Peer {
+    /// Its network address, for `Owner` and for recognising it when it comes back.
+    identity: Vec<u8>,
+    /// What it said it would accept, from `Initiate`. A report larger than this is
+    /// **segmented**, not dropped.
+    max_pdu: Option<usize>,
 }
 
 /// The report engine over every control block of an [`Ied`].
 #[derive(Debug)]
 pub struct Engine {
     blocks: BTreeMap<String, Rcb>,
-    buffer_len: usize,
-    /// What each association said it would accept, from `Initiate`. A report larger than
-    /// this is **segmented**, not dropped.
-    pdu: BTreeMap<AssocId, usize>,
+    capacity: usize,
+    peers: BTreeMap<AssocId, Peer>,
     /// The budget for an association that has not said — the server's own configured size.
     default_pdu: usize,
     /// Blocks the engine released **itself** since the last time anyone asked: an association
@@ -131,25 +237,14 @@ impl Engine {
             .blocks()
             .iter()
             .filter(|b| matches!(b.kind, BlockKind::Unbuffered | BlockKind::Buffered))
-            .map(|b| {
-                (
-                    b.reference.clone(),
-                    Rcb {
-                        buffered: matches!(b.kind, BlockKind::Buffered),
-                        owner: None,
-                        reserved: None,
-                        pending: BTreeMap::new(),
-                        due: None,
-                        integrity_due: None,
-                        buffer: Vec::new(),
-                        next_entry: 1,
-                        overflowed: false,
-                        seq: 0,
-                    },
-                )
-            })
+            .map(|b| (b.reference.clone(), Rcb { buffer: (b.kind == BlockKind::Buffered).then(Buffer::default), ..Rcb::default() }))
             .collect();
-        Engine { blocks, buffer_len: DEFAULT_BUFFER, pdu: BTreeMap::new(), default_pdu: DEFAULT_MAX_PDU, released: Vec::new() }
+        Engine { blocks, capacity: DEFAULT_BUFFER, peers: BTreeMap::new(), default_pdu: DEFAULT_MAX_PDU, released: Vec::new() }
+    }
+
+    /// An association opened from the network address `identity`.
+    pub fn on_association_opened(&mut self, assoc: AssocId, identity: Vec<u8>) {
+        self.peers.insert(assoc, Peer { identity, max_pdu: None });
     }
 
     /// What `assoc` negotiated as the largest MMS PDU it will accept.
@@ -158,16 +253,12 @@ impl Engine {
     /// difference between a client with a small buffer seeing a big data set and seeing
     /// nothing at all.
     pub fn set_max_pdu(&mut self, assoc: AssocId, max_pdu: usize) {
-        self.pdu.insert(assoc, max_pdu);
+        self.peers.entry(assoc).or_default().max_pdu = Some(max_pdu);
     }
 
     /// The budget every association gets before it has negotiated one.
     pub fn set_default_max_pdu(&mut self, max_pdu: usize) {
         self.default_pdu = max_pdu.max(MIN_SEGMENT_BUDGET);
-    }
-
-    fn budget(&self, assoc: AssocId) -> usize {
-        self.pdu.get(&assoc).copied().unwrap_or(self.default_pdu).max(MIN_SEGMENT_BUDGET)
     }
 
     /// The blocks the engine released on its own since this was last called.
@@ -188,120 +279,111 @@ impl Engine {
         self.blocks.get(reference)?.owner
     }
 
-    /// The association that holds a block, whether it has enabled it or only reserved it.
-    ///
-    /// This is what `Owner` publishes: a client that has written `Resv`/`ResvTms` holds the
-    /// block just as firmly as one that has enabled it, and an operator looking for who has
-    /// the block wants the same answer in both cases.
-    pub fn holder(&self, reference: &str) -> Option<AssocId> {
-        let rcb = self.blocks.get(reference)?;
-        rcb.owner.or_else(|| rcb.reserved.map(|r| r.assoc))
+    /// Entries a buffered block is holding.
+    pub fn buffered(&self, reference: &str) -> usize {
+        self.blocks.get(reference).and_then(|r| r.buffer.as_ref()).map_or(0, |b| b.entries.len())
     }
 
-    /// Every block `assoc` holds, so a caller can clear what it published about them.
-    pub fn held_by(&self, assoc: AssocId) -> Vec<String> {
-        self.blocks.iter().filter(|(_, r)| r.owner == Some(assoc) || r.reserved.is_some_and(|s| s.assoc == assoc)).map(|(k, _)| k.clone()).collect()
-    }
-
-    /// Decide whether `assoc` may write `attribute` of `block`, and apply the side effect.
+    /// A client's write of `attribute` of `block`: checked against who holds the block and
+    /// whether it is running, then stored and acted on.
     ///
-    /// Returns `Ok(())` when the write may proceed to the value store, or a `DataAccessError`
-    /// code when it may not.
+    /// Returns the `DataAccessError` code of a refusal, which changes nothing.
     pub fn on_write(&mut self, assoc: AssocId, ied: &mut Ied, block: &str, attribute: &str, value: &Value, now: Instant) -> Result<(), i64> {
-        // `now` starts the integrity period; everything else here is ownership.
-        let enabled = ied.value(&alloc::format!("{block}$RptEna")).and_then(bool_of).unwrap_or(false);
-        if !self.blocks.contains_key(block) {
-            return Ok(());
+        let rcb = self.blocks.get_mut(block).ok_or(DATA_ACCESS_NON_EXISTENT)?;
+        let path = alloc::format!("{block}${attribute}");
+        ied.check(&path, value)?;
+        let identity = self.peers.get(&assoc).map_or(&[][..], |p| &p.identity);
+        // Two clients cannot have the same block, and neither may one configure what another
+        // has reserved.
+        if rcb.held_by_other(assoc, identity) {
+            return Err(DATA_ACCESS_DENIED);
         }
-
-        let Some(rcb) = self.blocks.get_mut(block) else { return Ok(()) };
+        // The client that reserved the block is back on a new association.
+        if let Some(r) = &mut rcb.reserved {
+            r.assoc = assoc;
+            r.until = None;
+        }
         match attribute {
-            "RptEna" => {
-                let want = bool_of(value).unwrap_or(false);
-                if want {
-                    // Two clients cannot have the same block. This is the reservation, and it
-                    // is the reason an indexed block exists at all.
-                    if rcb.owner.is_some_and(|o| o != assoc) || rcb.reserved.is_some_and(|r| r.assoc != assoc) {
-                        return Err(DATA_ACCESS_DENIED);
-                    }
+            "RptEna" if value.as_bool() == Some(true) => {
+                if rcb.owner.is_none() {
                     rcb.owner = Some(assoc);
-                    rcb.pending.clear();
-                    rcb.due = None;
-                    // IEC 61850-7-2 §17.2.2: `SqNum` starts again when the block is enabled,
-                    // so a client cannot be handed a sequence that begins in the middle of
-                    // the previous client's — which is the one thing a client uses `SqNum`
-                    // for. libiec61850 zeroes it in the same place 🌐 (`reporting.c`).
                     rcb.seq = 0;
-                    rcb.integrity_due = integrity_period(ied, block).map(|ms| now.plus_millis(u64::from(ms)));
-                    let _ = ied.set_internal(&alloc::format!("{block}$SqNum"), Value::Unsigned(0));
-                } else {
-                    if rcb.owner.is_some_and(|o| o != assoc) {
-                        return Err(DATA_ACCESS_DENIED);
-                    }
-                    rcb.owner = None;
-                    rcb.integrity_due = None;
-                    rcb.pending.clear();
-                    rcb.due = None;
+                    rcb.integrity_due = ied.integrity_ms(block).map(|ms| now.plus_millis(ms));
+                    ied.put(block, "SqNum", Value::Unsigned(0));
                 }
-                Ok(())
             }
-            // A general interrogation and a buffer purge are the two things a client does *to*
-            // a running block rather than to its settings, so they are legal while enabled —
-            // and **only** then. A `GI` on a block nobody has enabled has nowhere to send its
-            // report, and honouring it would fill a buffered block with an interrogation the
-            // next client to connect never asked for.
-            "GI" | "PurgeBuf" => {
-                if rcb.owner != Some(assoc) {
+            "RptEna" => rcb.stop(self.capacity),
+            // A general interrogation and a purge are commands, not settings: the attribute
+            // reads false before and after.
+            "GI" => {
+                // An answer needs somebody to go to.
+                if rcb.owner.is_none() {
                     return Err(DATA_ACCESS_DENIED);
                 }
-                Ok(())
+                rcb.gi |= value.as_bool() == Some(true) && ied.trg_ops(block).general_interrogation();
+                return Ok(());
             }
-            // `Resv` reserves an unbuffered block and `ResvTms` a buffered one; both mean
-            // "this block is mine even though I have not enabled it yet", and both are
-            // released by writing the falsy value.
-            "Resv" | "ResvTms" => {
-                let linger = match attribute {
-                    "Resv" => bool_of(value).unwrap_or(false).then_some(None),
-                    // `ResvTms` is a count of seconds the reservation outlives the
-                    // association; zero releases it and a negative value is not a duration ⚠.
-                    _ => match integer_of(value).unwrap_or(0) {
-                        n if n > 0 => Some(Some(u32::try_from(n).unwrap_or(u32::MAX))),
-                        _ => None,
-                    },
-                };
-                if let Some(linger_secs) = linger {
-                    if rcb.reserved.is_some_and(|r| r.assoc != assoc) || rcb.owner.is_some_and(|o| o != assoc) {
-                        return Err(DATA_ACCESS_DENIED);
+            "PurgeBuf" => {
+                if value.as_bool() == Some(true) {
+                    rcb.window = None;
+                    if let Some(buffer) = &mut rcb.buffer {
+                        buffer.purge();
                     }
-                    rcb.reserved = Some(Reservation { assoc, linger_secs, until: None });
-                } else if rcb.reserved.is_some_and(|r| r.assoc == assoc) {
-                    rcb.reserved = None;
                 }
-                Ok(())
+                return Ok(());
             }
-            // `DatSet` is the one setting that changes what every *other* client's cached
-            // picture of this block means, so IEC 61850-7-2 §17.2.2 makes it bump `ConfRev`:
-            // a client caches the data set's member list against that number, and an
-            // inclusion bit string is only readable against the list it was built from.
-            // A data set the model has not got is refused rather than stored — a block
-            // pointing at a name nothing answers reports nothing and says nothing about why.
-            "DatSet" if !(enabled || rcb.owner.is_some_and(|o| o != assoc) || rcb.reserved.is_some_and(|r| r.assoc != assoc)) => {
-                let Some(name) = string_of(value) else { return Err(super::ied::DATA_ACCESS_VALUE_INVALID) };
-                if ied.data_set(&name).is_none() {
-                    return Err(super::ied::DATA_ACCESS_VALUE_INVALID);
-                }
-                if ied.value(&alloc::format!("{block}$DatSet")).and_then(string_of).as_deref() != Some(name.as_str()) {
-                    let conf_rev = ied.value(&alloc::format!("{block}$ConfRev")).and_then(unsigned_of).unwrap_or(0);
-                    let _ = ied.set_internal(&alloc::format!("{block}$ConfRev"), Value::Unsigned(u64::from(conf_rev.wrapping_add(1))));
-                }
-                Ok(())
+            // Both mean "this block is mine even though I have not enabled it yet", and both are
+            // released by writing the falsy value. `ResvTms` is an INT16 of seconds; its -1 is
+            // the engineering tool's to say, not a client's.
+            "Resv" | "ResvTms" => {
+                let linger_secs =
+                    if attribute == "ResvTms" { Some(unsigned_of(value).filter(|n| *n <= 0x7FFF).ok_or(DATA_ACCESS_VALUE_INVALID)?) } else { None };
+                let reserve = linger_secs.map_or(value.as_bool() == Some(true), |n| n > 0);
+                rcb.reserved = reserve.then(|| Reservation { assoc, identity: identity.to_vec(), linger_secs, until: None });
             }
-            // Everything else is a *setting*, and IEC 61850-7-2 §17.2 forbids changing one
-            // while the block is enabled. A server that allows it produces reports whose
-            // shape changes halfway through a sequence, which is worse than a refusal.
-            _ if enabled || rcb.owner.is_some_and(|o| o != assoc) || rcb.reserved.is_some_and(|r| r.assoc != assoc) => Err(DATA_ACCESS_DENIED),
-            _ => Ok(()),
+            // Everything else is a *setting*, and IEC 61850-7-2 §17.2 forbids changing one while
+            // the block is enabled. A server that allows it produces reports whose shape changes
+            // halfway through a sequence, which is worse than a refusal.
+            _ if rcb.owner.is_some() => return Err(DATA_ACCESS_DENIED),
+            "EntryID" => {
+                let after = match value {
+                    Value::OctetString(b) if b.is_empty() => 0,
+                    Value::OctetString(b) => <[u8; 8]>::try_from(b.as_slice()).map(u64::from_be_bytes).map_err(|_| DATA_ACCESS_VALUE_INVALID)?,
+                    _ => return Err(DATA_ACCESS_VALUE_INVALID),
+                };
+                if let Some(buffer) = &mut rcb.buffer {
+                    buffer.resume(after);
+                }
+            }
+            _ => {
+                let changed = match (attribute, ied.value(&path)) {
+                    ("DatSet" | "RptID", Some(old)) => old.as_str() != value.as_str(),
+                    ("BufTm" | "IntgPd", Some(old)) => unsigned_of(old) != unsigned_of(value),
+                    ("TrgOps", Some(old)) => TrgOps::from_value(old) != TrgOps::from_value(value),
+                    _ => false,
+                };
+                // A block pointing at a name nothing answers reports nothing and says nothing
+                // about why, so it is refused. The empty name is a block with no data set.
+                if attribute == "DatSet" && changed {
+                    if value.as_str().is_some_and(|name| !name.is_empty() && ied.data_set(name).is_none()) {
+                        return Err(DATA_ACCESS_VALUE_INVALID);
+                    }
+                    // A client caches the member list against `ConfRev`, and an inclusion bit
+                    // string is only readable against the list it was built from.
+                    ied.put(block, "ConfRev", Value::Unsigned(u64::from(ied.number(block, "ConfRev").wrapping_add(1))));
+                }
+                // The entries were made under the old settings and would be reported under the
+                // new ones (IEC 61850-7-2 §17.2.3 purges the buffer for exactly these).
+                if changed {
+                    rcb.window = None;
+                    if let Some(buffer) = &mut rcb.buffer {
+                        buffer.purge();
+                    }
+                }
+            }
         }
+        rcb.publish_owner(ied, block, &self.peers);
+        ied.set_internal(&path, value.clone())
     }
 
     /// An association ended: release everything it held.
@@ -310,322 +392,245 @@ impl Engine {
     /// the whole difference between the two — so the client that comes back can resume after
     /// the `EntryID` it last saw.
     pub fn on_association_closed(&mut self, ied: &mut Ied, assoc: AssocId, now: Instant) {
-        self.pdu.remove(&assoc);
-        let references: Vec<String> = self.blocks.keys().cloned().collect();
-        for reference in references {
-            let Some(rcb) = self.blocks.get_mut(&reference) else { continue };
+        self.peers.remove(&assoc);
+        for (reference, rcb) in &mut self.blocks {
+            if rcb.owner != Some(assoc) && rcb.reserved.as_ref().is_none_or(|r| r.assoc != assoc) {
+                continue;
+            }
             if rcb.owner == Some(assoc) {
-                rcb.owner = None;
-                rcb.due = None;
-                rcb.pending.clear();
-                if !rcb.buffered {
-                    rcb.buffer.clear();
-                }
+                rcb.stop(self.capacity);
                 // The engine's `owner` and the model's `RptEna` are two views of one fact, and
-                // the model is the one every *client* sees. Leaving it true hands the next
-                // client a block that reads as enabled, owned by nobody, and — because
-                // `on_write` refuses every setting while `RptEna` is true — impossible to
-                // configure without first guessing that it has to be turned off.
-                for (attribute, value) in [("RptEna", false), ("GI", false), ("PurgeBuf", false), ("Resv", false)] {
-                    if ied.value(&alloc::format!("{reference}${attribute}")).is_some() {
-                        let _ = ied.set_internal(&alloc::format!("{reference}${attribute}"), Value::Boolean(value));
-                    }
-                }
+                // the model is the one every *client* sees.
+                ied.put(reference, "RptEna", Value::Boolean(false));
                 self.released.push(reference.clone());
             }
-            match rcb.reserved {
-                // A `ResvTms` reservation outlives the association by the seconds it names,
-                // which is the whole reason the attribute is a duration and not a flag.
-                Some(Reservation { assoc: held, linger_secs: Some(secs), .. }) if held == assoc => {
-                    rcb.reserved = Some(Reservation { assoc, linger_secs: Some(secs), until: Some(now.plus_millis(u64::from(secs) * 1000)) });
-                }
-                Some(r) if r.assoc == assoc => {
+            if let Some(r) = rcb.reserved.as_mut().filter(|r| r.assoc == assoc) {
+                if let Some(secs) = r.linger_secs {
+                    r.until = Some(now.plus_millis(u64::from(secs) * 1000));
+                } else {
                     rcb.reserved = None;
-                    release_reservation(ied, &reference);
+                    release_reservation(ied, reference);
                 }
-                _ => {}
             }
+            rcb.publish_owner(ied, reference, &self.peers);
         }
     }
 
-    /// Drop reservations whose linger time has run out, and say so in the model.
-    fn expire_reservations(&mut self, ied: &mut Ied, now: Instant) {
-        let references: Vec<String> = self.blocks.keys().cloned().collect();
-        for reference in references {
-            let Some(rcb) = self.blocks.get_mut(&reference) else { continue };
-            if rcb.reserved.is_some_and(|r| r.until.is_some_and(|u| now >= u)) {
+    /// Fold a batch of changes into every block that reports them, and return the unbuffered
+    /// reports that are due.
+    pub fn commit(&mut self, ied: &mut Ied, dirty: &BTreeMap<String, TrgOps>, wall: EntryTime, now: Instant) -> Vec<Outgoing> {
+        self.run(ied, dirty, wall, now)
+    }
+
+    /// Time passed: close the gathering windows and take the integrity scans that are due.
+    pub fn on_timeout(&mut self, ied: &mut Ied, wall: EntryTime, now: Instant) -> Vec<Outgoing> {
+        for (reference, rcb) in &mut self.blocks {
+            if rcb.reserved.as_ref().and_then(|r| r.until).is_some_and(|until| now >= until) {
                 rcb.reserved = None;
-                release_reservation(ied, &reference);
+                release_reservation(ied, reference);
                 self.released.push(reference.clone());
             }
         }
-    }
-
-    /// Fold a batch of changes into every block that reports them, and emit what is due.
-    pub fn commit(&mut self, ied: &mut Ied, dirty: &BTreeMap<String, TrgOps>, wall: EntryTime, now: Instant) -> Vec<Outgoing> {
-        let references: Vec<String> = self.blocks.keys().cloned().collect();
-        for reference in &references {
-            self.gather(ied, reference, dirty, now);
-        }
-        self.emit_due(ied, wall, now)
-    }
-
-    /// Time passed: send whatever the gathering window or the integrity period has made due.
-    pub fn on_timeout(&mut self, ied: &mut Ied, wall: EntryTime, now: Instant) -> Vec<Outgoing> {
-        self.expire_reservations(ied, now);
-        self.emit_due(ied, wall, now)
+        self.run(ied, &BTreeMap::new(), wall, now)
     }
 
     /// When the engine next needs [`Engine::on_timeout`].
     pub fn next_timeout(&self) -> Option<Instant> {
-        self.blocks.values().filter_map(|r| min_of(min_of(r.due, r.integrity_due), r.reserved.and_then(|s| s.until))).min()
+        self.blocks.values().flat_map(|r| [r.window.as_ref().map(|w| w.due), r.integrity_due, r.reserved.as_ref().and_then(|s| s.until)]).flatten().min()
     }
 
-    /// Take the changes that concern one block into its pending set.
-    fn gather(&mut self, ied: &Ied, reference: &str, dirty: &BTreeMap<String, TrgOps>, now: Instant) {
-        let Some(rcb) = self.blocks.get(reference) else { return };
-        // A block nobody has enabled still buffers, if it is buffered; an unbuffered one with
-        // no owner has nothing to do at all.
-        if rcb.owner.is_none() && !rcb.buffered {
-            return;
-        }
-        let Some(data_set) = ied.value(&alloc::format!("{reference}$DatSet")).and_then(string_of) else { return };
-        let Some(ds) = ied.data_set(&data_set) else { return };
-        let trg_ops = ied.value(&alloc::format!("{reference}$TrgOps")).and_then(TrgOps::from_value).unwrap_or(TrgOps::NONE);
-        let buf_tm = ied.value(&alloc::format!("{reference}$BufTm")).and_then(unsigned_of).unwrap_or(0);
-
-        // A **member** is what a report is granular in, so the triggers of every leaf it
-        // covers are folded into one reason code. A data set whose member is a data object
-        // reports the object whole, with one inclusion bit and one `ReasonCode`
-        // (IEC 61850-8-1 §17.2.2, TISSUE 361 🌐) — reporting its attributes separately would
-        // give the client an inclusion bit string of a length its own data-set directory
-        // says nothing about.
-        let mut hits: Vec<(String, ReasonCode)> = Vec::new();
-        for member in &ds.members {
-            let mut reason = ReasonCode::NONE;
-            for leaf in &member.leaves {
-                if let Some(trigger) = dirty.get(leaf) {
-                    reason = merge_reason(reason, reason_for(*trigger, trg_ops));
-                }
-            }
-            if !reason.is_empty() {
-                hits.push((member.reference.clone(), reason));
-            }
-        }
-        if hits.is_empty() {
-            return;
-        }
-        let Some(rcb) = self.blocks.get_mut(reference) else { return };
-        for (member, reason) in hits {
-            let slot = rcb.pending.entry(member).or_insert(ReasonCode::NONE);
-            *slot = merge_reason(*slot, reason);
-        }
-        // `BufTm` gathers: the window opens at the first change and everything inside it goes
-        // into one report, which is what stops a three-phase trip becoming three reports.
-        if rcb.due.is_none() {
-            rcb.due = Some(now.plus_millis(u64::from(buf_tm)));
-        }
-    }
-
-    /// Emit every report whose window has closed or whose integrity period has elapsed.
-    fn emit_due(&mut self, ied: &mut Ied, wall: EntryTime, now: Instant) -> Vec<Outgoing> {
+    fn run(&mut self, ied: &mut Ied, dirty: &BTreeMap<String, TrgOps>, wall: EntryTime, now: Instant) -> Vec<Outgoing> {
         let mut out = Vec::new();
-        let references: Vec<String> = self.blocks.keys().cloned().collect();
-        for reference in references {
-            // A general interrogation is a *write* of `GI = true`, and it is consumed here so
-            // that one write produces exactly one report.
-            // Only a block somebody has enabled: `on_write` refuses `GI` otherwise, and this
-            // is the second half of that rule — a flag left set by an association that has
-            // since gone must not produce a report for the next client to enable the block.
-            let gi =
-                self.blocks.get(&reference).is_some_and(|r| r.owner.is_some()) && ied.value(&alloc::format!("{reference}$GI")).and_then(bool_of) == Some(true);
-            if gi {
-                let _ = ied.set_internal(&alloc::format!("{reference}$GI"), Value::Boolean(false));
-                out.extend(self.build(ied, &reference, Trigger::GeneralInterrogation, wall));
-            }
-            if ied.value(&alloc::format!("{reference}$PurgeBuf")).and_then(bool_of).unwrap_or(false) {
-                let _ = ied.set_internal(&alloc::format!("{reference}$PurgeBuf"), Value::Boolean(false));
-                if let Some(rcb) = self.blocks.get_mut(&reference) {
-                    rcb.buffer.clear();
-                    rcb.overflowed = false;
+        for (reference, rcb) in &mut self.blocks {
+            let budget = rcb.owner.and_then(|o| self.peers.get(&o)?.max_pdu).unwrap_or(self.default_pdu).max(MIN_SEGMENT_BUDGET);
+            let mut emit = |rcb: &mut Rcb, ied: &mut Ied, at: EntryTime, members: Members, gi: bool| {
+                if members.is_empty() {
+                    return;
                 }
-            }
-            let (due, integrity_due) = match self.blocks.get(&reference) {
-                Some(r) => (r.due, r.integrity_due),
-                None => continue,
+                if let Some(buffer) = &mut rcb.buffer {
+                    buffer.push(at, members, gi, self.capacity);
+                } else if let Some(assoc) = rcb.owner {
+                    out.extend(encode_entry(ied, reference, &mut rcb.seq, at, &members, None, budget).into_iter().map(|pdu| Outgoing { assoc, pdu }));
+                }
             };
-            if integrity_due.is_some_and(|d| now >= d) {
-                let period = integrity_period(ied, &reference);
-                if let Some(rcb) = self.blocks.get_mut(&reference) {
-                    rcb.integrity_due = period.map(|ms| now.plus_millis(u64::from(ms)));
-                }
-                out.extend(self.build(ied, &reference, Trigger::Integrity, wall));
+            let closed = |rcb: &mut Rcb| rcb.window.take_if(|w| now >= w.due);
+
+            // A window that ran out is a report of its own, even when the timer that should
+            // have closed it is late: a change made after it does not belong in it.
+            if let Some(w) = closed(rcb) {
+                emit(rcb, ied, w.opened, w.members, false);
             }
-            if due.is_some_and(|d| now >= d) {
-                out.extend(self.build(ied, &reference, Trigger::Change, wall));
+            // A block nobody has enabled still gathers, if it is buffered.
+            if (rcb.owner.is_some() || rcb.buffer.is_some()) && !dirty.is_empty() {
+                let changed = changes(ied, reference, dirty);
+                if !changed.is_empty() {
+                    if let Some(w) = rcb.window.take_if(|w| repeats(ied, reference, &w.members, &changed)) {
+                        emit(rcb, ied, w.opened, w.members, false);
+                    }
+                    let due = now.plus_millis(u64::from(ied.number(reference, "BufTm")));
+                    let window = rcb.window.get_or_insert_with(|| Window { due, opened: wall, members: Members::new() });
+                    for (i, (reason, value)) in changed {
+                        let slot = window.members.entry(i).or_insert_with(|| (ReasonCode::NONE, value.clone()));
+                        *slot = (either(slot.0, reason), value);
+                    }
+                }
+            }
+            let integrity = rcb.integrity_due.is_some_and(|due| now >= due);
+            // What was gathered first is reported first, whatever the scan would find.
+            let w = if integrity || rcb.gi { rcb.window.take() } else { closed(rcb) };
+            if let Some(w) = w {
+                emit(rcb, ied, w.opened, w.members, false);
+            }
+            if integrity {
+                rcb.integrity_due = ied.integrity_ms(reference).map(|ms| now.plus_millis(ms));
+                emit(rcb, ied, wall, everything(ied, reference, ReasonCode::NONE.with_integrity(true)), false);
+            }
+            if core::mem::take(&mut rcb.gi) {
+                emit(rcb, ied, wall, everything(ied, reference, ReasonCode::NONE.with_general_interrogation(true)), true);
             }
         }
         out
     }
 
-    /// Build one report, buffer it if nobody is listening, and encode it if somebody is.
+    /// The next entry a buffered block owes the client on `assoc`, as the PDUs that carry it;
+    /// empty when there is none.
     ///
-    /// The result is a *list* because a report longer than the association's negotiated PDU
-    /// is split into segments rather than dropped ([`segments`]).
-    fn build(&mut self, ied: &mut Ied, reference: &str, trigger: Trigger, wall: EntryTime) -> Vec<Outgoing> {
-        let Some(data_set) = ied.value(&alloc::format!("{reference}$DatSet")).and_then(string_of) else { return Vec::new() };
-        let Some(ds) = ied.data_set(&data_set).cloned() else { return Vec::new() };
-        let opt_flds = ied.value(&alloc::format!("{reference}$OptFlds")).and_then(OptFlds::from_value).unwrap_or(OptFlds::NONE);
-        let rpt_id = ied.value(&alloc::format!("{reference}$RptID")).and_then(string_of).unwrap_or_else(|| String::from(reference));
-        let conf_rev = ied.value(&alloc::format!("{reference}$ConfRev")).and_then(unsigned_of).unwrap_or(0);
-        let members = ds.references();
-
-        let mut reasons: BTreeMap<String, ReasonCode> = match trigger {
-            // A general interrogation and an integrity scan both report *every* member; what
-            // differs is the reason code each carries, and a client acts on the difference.
-            Trigger::GeneralInterrogation => members.iter().map(|m| (m.clone(), ReasonCode::NONE.with_general_interrogation(true))).collect(),
-            Trigger::Integrity => members.iter().map(|m| (m.clone(), ReasonCode::NONE.with_integrity(true))).collect(),
-            Trigger::Change => {
-                let Some(rcb) = self.blocks.get_mut(reference) else { return Vec::new() };
-                rcb.due = None;
-                core::mem::take(&mut rcb.pending)
+    /// Call it only when the PDUs can be sent: the entry counts as delivered, and the block's
+    /// `EntryID` moves to it.
+    pub fn next_buffered(&mut self, ied: &mut Ied, assoc: AssocId) -> Vec<Vec<u8>> {
+        let budget = self.peers.get(&assoc).and_then(|p| p.max_pdu).unwrap_or(self.default_pdu).max(MIN_SEGMENT_BUDGET);
+        for (reference, rcb) in self.blocks.iter_mut().filter(|(_, r)| r.owner == Some(assoc)) {
+            let Some(buffer) = &mut rcb.buffer else { continue };
+            // Ordered by identifier, so the first one not delivered is found by bisection.
+            while let Some(i) = Some(buffer.entries.partition_point(|e| e.id <= buffer.delivered)).filter(|i| *i < buffer.entries.len()) {
+                let Some(entry) = buffer.entries.get(i) else { break };
+                buffer.delivered = entry.id;
+                let pdus = encode_entry(ied, reference, &mut rcb.seq, entry.at, &entry.members, Some((entry.id, buffer.overflowed)), budget);
+                if entry.gi {
+                    buffer.entries.remove(i);
+                }
+                if !pdus.is_empty() {
+                    buffer.overflowed = false;
+                    return pdus;
+                }
             }
-        };
-        // A member with no value is not reported at all. Including it would need a
-        // placeholder, and a placeholder in a report is a value the client will act on —
-        // worse than the member being absent, which the inclusion bit string already says.
-        // A member that names a data object is read **whole**, as the structure it is.
-        let values: BTreeMap<String, Value> = reasons.keys().filter_map(|m| ied.read_reference(m).map(|v| (m.clone(), v))).collect();
-        reasons.retain(|m, _| values.contains_key(m));
-        if reasons.is_empty() {
-            return Vec::new();
         }
-        let entry_time = wall;
-
-        let Some(rcb) = self.blocks.get_mut(reference) else { return Vec::new() };
-        let entry_id = rcb.next_entry;
-        rcb.next_entry = rcb.next_entry.wrapping_add(1);
-
-        // A buffered block buffers **every** entry, whether or not anyone is listening —
-        // which is what makes `EntryID` a position a client can resume from. Keeping only
-        // the entries made while nobody was there would leave the last delivered identifier
-        // outside the buffer, so a reconnecting client's resume point would look *lost* and
-        // it would be sent the whole buffer again. An unbuffered block keeps nothing, which
-        // is the whole difference between `BR` and `RP`.
-        //
-        // A general interrogation is not an event; it is an answer to a request, and
-        // buffering it would replay the client's own question to whoever connects next.
-        if rcb.buffered && trigger != Trigger::GeneralInterrogation {
-            if rcb.buffer.len() >= self.buffer_len {
-                rcb.buffer.remove(0);
-                rcb.overflowed = true;
-            }
-            rcb.buffer.push(Buffered { entry_id, at: entry_time, reasons: reasons.clone(), values: values.clone() });
-        }
-
-        let Some(assoc) = rcb.owner else { return Vec::new() };
-
-        let overflowed = core::mem::take(&mut rcb.overflowed);
-        let buffered = rcb.buffered;
-        let seq = rcb.seq;
-        rcb.seq = if buffered { seq.wrapping_add(1) % 0x1_0000 } else { seq.wrapping_add(1) % 0x100 };
-        // The attribute a client reads back is the `SqNum` of the report it has just been
-        // sent, not the one after it — that is the number the report itself carries.
-        let _ = ied.set_internal(&alloc::format!("{reference}$SqNum"), Value::Unsigned(u64::from(seq)));
-        if buffered {
-            let _ = ied.set_internal(&alloc::format!("{reference}$EntryID"), Value::OctetString(entry_id.to_be_bytes().to_vec()));
-            let _ = ied.set_internal(&alloc::format!("{reference}$TimeOfEntry"), Value::BinaryTime(entry_time.to_octets().to_vec()));
-        }
-
-        let report = assemble(
-            &rpt_id,
-            opt_flds,
-            &members,
-            &reasons,
-            &values,
-            &ReportHeader { seq_num: seq, entry_time, data_set: data_set.clone(), conf_rev, entry_id, buffered, overflowed },
-        );
-        segments(&report, self.budget(assoc)).into_iter().map(|pdu| Outgoing { assoc, pdu }).collect()
+        Vec::new()
     }
 }
 
-/// Why a report is being built.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trigger {
-    /// A `dchg`/`qchg`/`dupd` gathering window closed.
-    Change,
-    /// The integrity period elapsed.
-    Integrity,
-    /// The client wrote `GI = true`.
-    GeneralInterrogation,
-}
-
-struct ReportHeader {
-    seq_num: u32,
-    entry_time: EntryTime,
-    data_set: String,
-    conf_rev: u32,
-    entry_id: u64,
-    buffered: bool,
-    overflowed: bool,
-}
-
-/// Turn a set of included members into the report IEC 61850-8-1 Table 40 describes.
+/// The members of a block's data set that `dirty` changed in a way its `TrgOps` asks for.
 ///
-/// `members` is the data set's member list — one inclusion bit, one value and one
-/// `ReasonCode` each. A member that names a data object contributes the whole structure, not
-/// its attributes one at a time: the inclusion bit string is as long as the data set's
-/// *directory* is, or a client indexing one against the other reads every value at the wrong
-/// place (IEC 61850-8-1 §17.2.2, TISSUE 361 🌐).
-fn assemble(
-    rpt_id: &str,
-    opt_flds: OptFlds,
-    members: &[String],
-    reasons: &BTreeMap<String, ReasonCode>,
-    values: &BTreeMap<String, Value>,
-    header: &ReportHeader,
-) -> Report {
-    // `BufOvfl` and `EntryID` exist only on a **buffered** control block (IEC 61850-7-2 §17.2
-    // gives the URCB neither), and SCL's `bufOvfl` attribute defaults to *true* — so a
-    // perfectly ordinary `<OptFields/>` on an unbuffered block asks for a field that block
-    // cannot have. The report is built from the flags that actually apply, and the header it
-    // publishes says the same thing, or a client reads the field after it at the wrong offset.
-    let opt_flds = if header.buffered { opt_flds } else { opt_flds.with_buffer_overflow(false).with_entry_id(false) };
-    // `segmentation` belongs to the **segmenter**, not to the configuration. SCL's `<OptFields>`
-    // has the attribute and a file may set it, but a report that fits in one PDU carries no
-    // `SubSeqNum` to go with it — and a flag promising a field that is not there is the one
-    // thing the decoder may not forgive. [`segments`] sets it on the segments it makes.
+/// A **member** is what a report is granular in, so the triggers of every leaf it covers are
+/// folded into one reason code. A data set whose member is a data object reports the object
+/// whole, with one inclusion bit and one `ReasonCode` (IEC 61850-8-1 §17.2.2, TISSUE 361 🌐).
+fn changes(ied: &Ied, block: &str, dirty: &BTreeMap<String, TrgOps>) -> Members {
+    let Some(ds) = ied.block_data_set(block) else { return Members::new() };
+    let trg_ops = ied.trg_ops(block);
+    changed_members(ied, ds, dirty, trg_ops).collect()
+}
+
+/// The members of `ds` that `dirty` changed in a way `trg_ops` asks for, with the value each has
+/// now. A member with no value is not included: a placeholder in a report is a value the client
+/// will act on.
+///
+/// The **log** engine uses this too. A client that configures a log control block and a report
+/// control block with the same `TrgOps` must get the same events in both, and two
+/// implementations of "did this change matter" is exactly how they stop agreeing.
+pub(super) fn changed_members<'a>(
+    ied: &'a Ied,
+    ds: &'a ServedDataSet,
+    dirty: &'a BTreeMap<String, TrgOps>,
+    trg_ops: TrgOps,
+) -> impl Iterator<Item = (usize, (ReasonCode, Value))> + 'a {
+    ds.members.iter().enumerate().filter_map(move |(i, member)| {
+        let hit = |raised: fn(TrgOps) -> bool| raised(trg_ops) && member.leaves.iter().any(|leaf| dirty.get(leaf).copied().is_some_and(raised));
+        let reason = ReasonCode::NONE
+            .with_data_change(hit(TrgOps::data_change))
+            .with_quality_change(hit(TrgOps::quality_change))
+            .with_data_update(hit(TrgOps::data_update));
+        if reason.is_empty() { None } else { Some((i, (reason, ied.read_reference(&member.reference)?))) }
+    })
+}
+
+/// Whether `changed` holds a second event of a member the window already has, which closes it
+/// (IEC 61850-7-2 §17.2.2). A measured value is the exception the standard makes: its newer
+/// value replaces the older one, or `BufTm` would thin out nothing.
+fn repeats(ied: &Ied, block: &str, window: &Members, changed: &Members) -> bool {
+    let measured = |i: usize| ied.block_data_set(block).and_then(|ds| ds.members.get(i)).and_then(|m| ied.node_at(&m.reference)?.fc) == Some(Fc::MX);
+    changed.keys().any(|i| window.contains_key(i) && !measured(*i))
+}
+
+/// The change reasons of both.
+pub(super) fn either(a: ReasonCode, b: ReasonCode) -> ReasonCode {
+    a.with_data_change(a.data_change() || b.data_change())
+        .with_quality_change(a.quality_change() || b.quality_change())
+        .with_data_update(a.data_update() || b.data_update())
+}
+
+/// Every member of a block's data set, for the same reason: a general interrogation and an
+/// integrity scan both report the whole of it.
+fn everything(ied: &Ied, block: &str, reason: ReasonCode) -> Members {
+    let Some(ds) = ied.block_data_set(block) else { return Members::new() };
+    ds.members.iter().enumerate().filter_map(|(i, m)| Some((i, (reason, ied.read_reference(&m.reference)?)))).collect()
+}
+
+/// One entry as the PDUs that carry it, with the block's `SqNum` counted and what the block
+/// publishes about its last report brought up to date.
+///
+/// `buffered` is the `EntryID` and `BufOvfl` of a buffered block's entry. Neither exists on an
+/// unbuffered one (IEC 61850-7-2 §17.2), and SCL's `bufOvfl` attribute defaults to *true*, so a
+/// perfectly ordinary `<OptFields/>` asks for a field that block cannot have: the report is
+/// built from the flags that apply, and its header says the same thing.
+fn encode_entry(ied: &mut Ied, block: &str, seq: &mut u32, at: EntryTime, members: &Members, buffered: Option<(u64, bool)>, budget: usize) -> Vec<Vec<u8>> {
+    let Some(ds) = ied.block_data_set(block) else { return Vec::new() };
+    let mut opt_flds = ied.value(&alloc::format!("{block}$OptFlds")).and_then(OptFlds::from_value).unwrap_or(OptFlds::NONE);
+    if buffered.is_none() {
+        opt_flds = opt_flds.with_buffer_overflow(false).with_entry_id(false);
+    }
+    // `segmentation` belongs to the **segmenter**, not to the configuration: a report that fits
+    // in one PDU carries no `SubSeqNum`, and a flag promising a field that is not there is the
+    // one thing a decoder may not forgive.
     let opt_flds = opt_flds.with_segmentation(false);
-    // A member is included only when there is a *value* for it. A placeholder in a report is
-    // a number the client will act on, so the inclusion bit string and the entries are built
-    // from the same filter rather than from two.
-    let included: Vec<usize> = members.iter().enumerate().filter(|(_, m)| reasons.contains_key(*m) && values.contains_key(*m)).map(|(i, _)| i).collect();
-    let entries: Vec<ReportEntry> = included
+    let included: Vec<usize> = members.keys().copied().collect();
+    let entries = members
         .iter()
-        .filter_map(|i| {
-            let member = members.get(*i)?;
+        .filter_map(|(i, (reason, value))| {
+            let member = ds.members.get(*i)?;
             Some(ReportEntry {
                 index: *i,
-                reference: opt_flds.data_reference().then(|| member.clone()),
-                value: values.get(member)?.clone(),
-                reason: opt_flds.reason_for_inclusion().then(|| reasons.get(member).copied().unwrap_or(ReasonCode::NONE)),
+                reference: opt_flds.data_reference().then(|| member.reference.clone()),
+                value: value.clone(),
+                reason: opt_flds.reason_for_inclusion().then_some(*reason),
             })
         })
         .collect();
-    Report {
-        rpt_id: String::from(rpt_id),
+    let report = Report {
+        rpt_id: String::from(ied.text(block, "RptID").unwrap_or(block)),
         opt_flds,
-        seq_num: opt_flds.sequence_number().then_some(header.seq_num),
-        time_of_entry: opt_flds.report_time_stamp().then_some(header.entry_time),
-        data_set: opt_flds.data_set_name().then(|| header.data_set.clone()),
-        buf_ovfl: opt_flds.buffer_overflow().then_some(header.overflowed),
-        entry_id: opt_flds.entry_id().then(|| header.entry_id.to_be_bytes().to_vec()),
-        conf_rev: opt_flds.conf_revision().then_some(header.conf_rev),
+        seq_num: opt_flds.sequence_number().then_some(*seq),
+        time_of_entry: opt_flds.report_time_stamp().then_some(at),
+        data_set: opt_flds.data_set_name().then(|| ds.reference.clone()),
+        buf_ovfl: buffered.filter(|_| opt_flds.buffer_overflow()).map(|(_, overflowed)| overflowed),
+        entry_id: buffered.filter(|_| opt_flds.entry_id()).map(|(id, _)| id.to_be_bytes().to_vec()),
+        conf_rev: opt_flds.conf_revision().then(|| ied.number(block, "ConfRev")),
         sub_seq_num: None,
         more_segments_follow: false,
-        inclusion: Report::inclusion_for(members.len(), &included),
+        inclusion: Report::inclusion_for(ds.members.len(), &included),
         entries,
+    };
+    let pdus = segments(&report, budget);
+    if !pdus.is_empty() {
+        // The attribute a client reads back is the `SqNum` of the report it has just been sent,
+        // not the one after it — that is the number the report itself carries.
+        ied.put(block, "SqNum", Value::Unsigned(u64::from(*seq)));
+        *seq = (*seq + 1) % if buffered.is_some() { 0x1_0000 } else { 0x100 };
+        if let Some((id, _)) = buffered {
+            ied.put(block, "EntryID", Value::OctetString(id.to_be_bytes().to_vec()));
+            ied.put(block, "TimeOfEntry", Value::BinaryTime(at.to_octets().to_vec()));
+        }
     }
+    pdus
 }
 
 /// The smallest PDU the segmenter will aim at.
@@ -730,157 +735,11 @@ fn encode(report: &Report) -> crate::common::Result<Vec<u8>> {
     Mms::Unconfirmed(Unconfirmed::InformationReport { access: VariableAccess::VariableListName(ObjectName::VmdSpecific(REPORT_LIST_NAME)), results }).to_vec()
 }
 
-impl Engine {
-    /// Entries a buffered block is holding for a client that is not listening.
-    pub fn buffered(&self, reference: &str) -> usize {
-        self.blocks.get(reference).map_or(0, |r| r.buffer.len())
-    }
-
-    /// Hand a newly-enabling client everything the block buffered while nobody was listening,
-    /// resuming after `after` when the client wrote an `EntryID`.
-    ///
-    /// This is what a buffered control block is *for*: a client that lost its association gets
-    /// the events it missed rather than a gap it cannot see.
-    pub fn drain_buffer(&mut self, ied: &mut Ied, reference: &str, after: Option<u64>) -> Vec<Outgoing> {
-        let Some(rcb) = self.blocks.get_mut(reference) else { return Vec::new() };
-        let Some(assoc) = rcb.owner else { return Vec::new() };
-        // A client that asks to resume after an `EntryID` the buffer no longer holds has a
-        // hole it cannot see. IEC 61850-7-2 §17.2 answers that with `BufOvfl`, which is the
-        // only thing that tells "here is everything since you left" from "here is everything
-        // I still have" — so a resume point that is gone raises it rather than replaying the
-        // buffer as if nothing had been lost.
-        let (start, lost) = match after {
-            Some(id) => match rcb.buffer.iter().position(|b| b.entry_id == id) {
-                Some(i) => (i + 1, false),
-                None => (0, true),
-            },
-            None => (0, false),
-        };
-        // The entries **stay**. The buffer is a ring the `EntryID` indexes into, not a queue
-        // that empties on read: a client that reconnects and asks to resume from an earlier
-        // point gets what it asks for, and the ring is bounded by `buffer_len` either way.
-        let pending: Vec<Buffered> = rcb.buffer.get(start.min(rcb.buffer.len())..).map(<[Buffered]>::to_vec).unwrap_or_default();
-        let overflowed = core::mem::take(&mut rcb.overflowed) || lost;
-        let budget = self.budget(assoc);
-        let mut out = Vec::new();
-        for (n, entry) in pending.iter().enumerate() {
-            let Some(rcb) = self.blocks.get_mut(reference) else { break };
-            let seq = rcb.seq;
-            rcb.seq = seq.wrapping_add(1) % 0x1_0000;
-            out.extend(Engine::replay(ied, reference, assoc, entry, n == 0 && overflowed, seq, budget));
-        }
-        out
-    }
-
-    fn replay(ied: &mut Ied, reference: &str, assoc: AssocId, entry: &Buffered, overflowed: bool, seq: u32, budget: usize) -> Vec<Outgoing> {
-        let Some(data_set) = ied.value(&alloc::format!("{reference}$DatSet")).and_then(string_of) else { return Vec::new() };
-        let Some(ds) = ied.data_set(&data_set).cloned() else { return Vec::new() };
-        let opt_flds = ied.value(&alloc::format!("{reference}$OptFlds")).and_then(OptFlds::from_value).unwrap_or(OptFlds::NONE);
-        let rpt_id = ied.value(&alloc::format!("{reference}$RptID")).and_then(string_of).unwrap_or_else(|| String::from(reference));
-        let conf_rev = ied.value(&alloc::format!("{reference}$ConfRev")).and_then(unsigned_of).unwrap_or(0);
-        let _ = ied.set_internal(&alloc::format!("{reference}$SqNum"), Value::Unsigned(u64::from(seq)));
-        let _ = ied.set_internal(&alloc::format!("{reference}$EntryID"), Value::OctetString(entry.entry_id.to_be_bytes().to_vec()));
-        let _ = ied.set_internal(&alloc::format!("{reference}$TimeOfEntry"), Value::BinaryTime(entry.at.to_octets().to_vec()));
-        let report = assemble(
-            &rpt_id,
-            opt_flds,
-            &ds.references(),
-            &entry.reasons,
-            &entry.values,
-            &ReportHeader { seq_num: seq, entry_time: entry.at, data_set: data_set.clone(), conf_rev, entry_id: entry.entry_id, buffered: true, overflowed },
-        );
-        segments(&report, budget).into_iter().map(|pdu| Outgoing { assoc, pdu }).collect()
-    }
-}
-
-/// What a block's `TrgOps` makes of a leaf's triggers: the reason it is included, or nothing.
-///
-/// The **log** engine uses this too. A client that configures a log control block and a report
-/// control block with the same `TrgOps` must get the same events in both, and two
-/// implementations of "did this change matter" is exactly how they stop agreeing.
-pub(crate) fn reason_for(trigger: TrgOps, trg_ops: TrgOps) -> ReasonCode {
-    let mut reason = ReasonCode::NONE;
-    if trigger.data_change() && trg_ops.data_change() {
-        reason = reason.with_data_change(true);
-    }
-    if trigger.quality_change() && trg_ops.quality_change() {
-        reason = reason.with_quality_change(true);
-    }
-    if trigger.data_update() && trg_ops.data_update() {
-        reason = reason.with_data_update(true);
-    }
-    reason
-}
-
 /// Say in the model that nobody is holding this block any more.
-fn release_reservation(ied: &mut Ied, reference: &str) {
-    for (attribute, value) in [("Resv", Value::Boolean(false)), ("ResvTms", Value::Integer(0)), ("Owner", Value::OctetString(Vec::new()))] {
-        let path = alloc::format!("{reference}${attribute}");
-        if ied.value(&path).is_some() {
-            let _ = ied.set_internal(&path, value);
-        }
-    }
-}
-
-/// The integrity period of a block, when it has one **and** asks for integrity reports.
-///
-/// IEC 61850-7-2 §17.2.2 makes `IntgPd` meaningful only while `TrgOps.integrity` is set: the
-/// period is how often, and the trigger is whether. A server that scans on the period alone
-/// sends a client reports it did not subscribe to, and `ied scl validate` already reports the
-/// mismatch as a finding (`FindingCode::ReportTriggers`) — so the engine had better agree with
-/// the validator about what the file means.
-fn integrity_period(ied: &Ied, block: &str) -> Option<u32> {
-    let trg_ops = ied.value(&alloc::format!("{block}$TrgOps")).and_then(TrgOps::from_value).unwrap_or(TrgOps::NONE);
-    if !trg_ops.integrity() {
-        return None;
-    }
-    ied.value(&alloc::format!("{block}$IntgPd")).and_then(unsigned_of).filter(|p| *p > 0)
-}
-
-fn merge_reason(a: ReasonCode, b: ReasonCode) -> ReasonCode {
-    let (_, mut left) = a.to_bit_string();
-    let (_, right) = b.to_bit_string();
-    for (l, r) in left.iter_mut().zip(&right) {
-        *l |= *r;
-    }
-    ReasonCode::from_bit_string(&left)
-}
-
-fn min_of(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-fn bool_of(v: &Value) -> Option<bool> {
-    match v {
-        Value::Boolean(b) => Some(*b),
-        _ => None,
-    }
-}
-
-fn unsigned_of(v: &Value) -> Option<u32> {
-    match v {
-        Value::Unsigned(n) => u32::try_from(*n).ok(),
-        Value::Integer(n) => u32::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
-fn integer_of(v: &Value) -> Option<i64> {
-    match v {
-        Value::Integer(n) => Some(*n),
-        Value::Unsigned(n) => i64::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
-fn string_of(v: &Value) -> Option<String> {
-    match v {
-        Value::VisibleString(s) | Value::MmsString(s) => (!s.is_empty()).then(|| s.clone()),
-        _ => None,
-    }
+fn release_reservation(ied: &mut Ied, block: &str) {
+    ied.put(block, "Resv", Value::Boolean(false));
+    ied.put(block, "ResvTms", Value::Integer(0));
+    ied.put(block, "Owner", Value::OctetString(Vec::new()));
 }
 
 #[cfg(test)]

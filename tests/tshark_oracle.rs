@@ -6,7 +6,7 @@
 
 mod common;
 
-use iec61850_kit::common::{Instant, Quality, TimeQuality, UtcTime};
+use iec61850_kit::common::{Instant, Quality, Source, TimeQuality, UtcTime, Validity};
 use iec61850_kit::proto::data::Value;
 use iec61850_kit::proto::ethernet::{ETHERTYPE_GOOSE, ETHERTYPE_SV, FrameHeader, MacAddr, RESERVED1_SIMULATION, VlanTag};
 use iec61850_kit::proto::goose::GoosePdu;
@@ -256,4 +256,83 @@ fn a_ninety_six_kilohertz_stream_numbers_its_samples_positively() {
         assert!(text.contains(needle), "missing {needle} in {text}");
     }
     assert!(!text.contains("\"sv.smpCnt\": \"-"), "no smpCnt may dissect as a negative number: {text}");
+}
+
+/// Every quality flag, as Wireshark names it: the 32-bit word of a sampled value numbers its bits
+/// from the least significant end, the opposite of the bit string MMS and GOOSE carry.
+#[test]
+fn sv_quality_flags_dissect_as_the_flags_they_are() {
+    let Some(tshark) = common::tshark() else { return };
+    let g = Quality::GOOD;
+    let cases = [
+        ("validity", Quality { validity: Validity::Invalid, ..g }),
+        ("validity", Quality { validity: Validity::Questionable, ..g }),
+        ("overflow", Quality { overflow: true, ..g }),
+        ("outofrange", Quality { out_of_range: true, ..g }),
+        ("badreference", Quality { bad_reference: true, ..g }),
+        ("oscillatory", Quality { oscillatory: true, ..g }),
+        ("failure", Quality { failure: true, ..g }),
+        ("olddata", Quality { old_data: true, ..g }),
+        ("inconsistent", Quality { inconsistent: true, ..g }),
+        ("inaccurate", Quality { inaccurate: true, ..g }),
+        ("source", Quality { source: Source::Substituted, ..g }),
+        ("test", Quality { test: true, ..g }),
+        ("operatorblocked", Quality { operator_blocked: true, ..g }),
+        ("derived", Quality { derived: true, ..g }),
+    ];
+    let header =
+        FrameHeader { dst: MacAddr::SV_BASE, src: MacAddr([2, 0, 0, 0, 0, 2]), vlan: None, ethertype: ETHERTYPE_SV, appid: 0x4000, reserved1: 0, reserved2: 0 };
+    let mut mu = SvPublisher::new(SvPublisherConfig::new(header, "Q", SvProfile::LE_80_50HZ)).unwrap();
+    let mut frames = Vec::new();
+    for (_, q) in &cases {
+        let block = PhsMeas1 { currents: [1; 4], current_quality: [*q; 4], voltages: [1; 4], voltage_quality: [*q; 4] }.encode();
+        mu.publish_repeating(Instant::ZERO, &block).unwrap();
+        frames.push(mu.poll_transmit().unwrap().to_vec());
+    }
+    let dir = std::env::temp_dir().join(format!("iec61850-kit-svq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcap = dir.join("q.pcap");
+    common::write_pcap(&pcap, &frames);
+    let names = [
+        "validity",
+        "overflow",
+        "outofrange",
+        "badreference",
+        "oscillatory",
+        "failure",
+        "olddata",
+        "inconsistent",
+        "inaccurate",
+        "source",
+        "test",
+        "operatorblocked",
+        "derived",
+    ];
+    let mut cmd = std::process::Command::new(tshark);
+    // The dissector reads a sample block as 9-2LE only when told to.
+    cmd.arg("-r").arg(&pcap).args(["-o", "sv.decode_data_as_phsmeas:TRUE", "-T", "fields", "-E", "occurrence=f"]);
+    for n in names {
+        cmd.args(["-e", &format!("sv.meas_quality.{n}")]);
+    }
+    let out = cmd.output().expect("run tshark");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), cases.len(), "{text}");
+    for ((flag, q), line) in cases.iter().zip(lines) {
+        for (name, shown) in names.iter().zip(line.split('\t')) {
+            let expected = match (*name, q.validity) {
+                ("validity", Validity::Invalid) => 2,
+                ("validity", Validity::Questionable) => 3,
+                (n, _) => u32::from(n == *flag),
+            };
+            let shown = match shown {
+                "True" => 1,
+                "False" => 0,
+                hex => u32::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+            };
+            assert_eq!(shown, expected, "{flag}: Wireshark shows {name}: {line}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

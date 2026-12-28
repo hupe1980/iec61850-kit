@@ -40,18 +40,18 @@
       <DO name="ConfRevNum" type="INS_T"/>
     </LNodeType>
     <DOType id="INC_T" cdc="INC">
-      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="Enum" type="Mod_E" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="SPS_T" cdc="SPS">
-      <DA name="stVal" fc="ST" bType="BOOLEAN"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="BOOLEAN" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="INS_T" cdc="INS">
-      <DA name="stVal" fc="ST" bType="INT32"/>
-      <DA name="q" fc="ST" bType="Quality"/>
+      <DA name="stVal" fc="ST" bType="INT32" dchg="true"/>
+      <DA name="q" fc="ST" bType="Quality" qchg="true"/>
       <DA name="t" fc="ST" bType="Timestamp"/>
     </DOType>
     <DOType id="ORG_T" cdc="ORG">

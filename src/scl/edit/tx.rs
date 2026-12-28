@@ -169,14 +169,45 @@ pub struct Tx<'a> {
     doc: &'a roxmltree::Document<'a>,
     layout: Layout,
     patches: Vec<Patch>,
+    /// Elements that had no children and are getting some.
+    filled: Vec<Filled<'a>>,
+}
+
+/// An element without child elements, and the children this transaction gives it.
+///
+/// They are written as one patch: a self-closing tag can be opened only once, and children that
+/// arrive in any order have to leave in the schema's.
+struct Filled<'a> {
+    parent: Element<'a>,
+    /// `(schema rank, text)`.
+    children: Vec<(usize, String)>,
 }
 
 impl<'a> Tx<'a> {
     pub(crate) fn new(text: &'a str, doc: &'a roxmltree::Document<'a>) -> Tx<'a> {
-        Tx { text, doc, layout: Layout::infer(text, doc.root_element()), patches: Vec::new() }
+        Tx { text, doc, layout: Layout::infer(text, doc.root_element()), patches: Vec::new(), filled: Vec::new() }
     }
 
-    pub(crate) fn into_patches(self) -> Vec<Patch> {
+    pub(crate) fn into_patches(mut self) -> Vec<Patch> {
+        for mut f in core::mem::take(&mut self.filled) {
+            f.children.sort_by_key(|(rank, _)| *rank);
+            let mut xml: String = f.children.into_iter().map(|(_, x)| x).collect();
+            let indent = indent_at(self.text, f.parent.range().start);
+            let (open_end, self_closing) = self.start_tag_end(f.parent);
+            let patch = if self_closing {
+                let slash = self.slash_before(open_end);
+                Patch::replace(slash..open_end + 1, format!(">{xml}{}{indent}</{}>", self.layout.newline, self.qname(f.parent)))
+            } else {
+                let close = self.end_tag_start(f.parent);
+                if !self.text.get(open_end + 1..close).unwrap_or("").contains('\n') {
+                    // `<P></P>` or `<P>text</P>`: put the closing tag on its own line.
+                    xml.push_str(self.layout.newline);
+                    xml.push_str(indent);
+                }
+                Patch::insert(open_end + 1, xml)
+            };
+            self.patches.push(patch);
+        }
         self.patches
     }
 
@@ -267,22 +298,15 @@ impl<'a> Tx<'a> {
         xml.push_str(self.layout.newline);
         xml.push_str(&indent);
         render(&prefix, &indent, &mut xml);
-        let (open_end, self_closing) = self.start_tag_end(parent);
         if let Some(s) = after {
             self.patches.push(Patch::insert(s.range().end, xml));
-        } else if self_closing {
-            let slash = self.slash_before(open_end);
-            let name = self.qname(parent);
-            self.patches.push(Patch::replace(slash..open_end + 1, format!(">{xml}{}{parent_indent}</{name}>", self.layout.newline)));
-        } else {
-            let close = self.end_tag_start(parent);
-            let content = self.text.get(open_end + 1..close).unwrap_or("");
-            if siblings.is_empty() && !content.contains('\n') {
-                // `<P></P>` or `<P>text</P>`: put the closing tag on its own line.
-                xml.push_str(self.layout.newline);
-                xml.push_str(parent_indent);
-            }
+        } else if !siblings.is_empty() {
+            let (open_end, _) = self.start_tag_end(parent);
             self.patches.push(Patch::insert(open_end + 1, xml));
+        } else if let Some(f) = self.filled.iter_mut().find(|f| f.parent.same(&parent)) {
+            f.children.push((want, xml));
+        } else {
+            self.filled.push(Filled { parent, children: alloc::vec![(want, xml)] });
         }
     }
 

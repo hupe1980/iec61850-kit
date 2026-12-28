@@ -376,6 +376,10 @@ impl Publisher {
                 slot.copy_from_slice(block);
             }
         }
+        // The template carries one `refrTm`; each ASDU has its own.
+        if let Some(t) = self.refr_tm {
+            self.set_refr_tm(t);
+        }
         Ok(())
     }
 
@@ -805,5 +809,21 @@ mod tests {
         let mut p = Publisher::new(cfg(SvProfile::LE_80_50HZ).with_simulation(true)).unwrap();
         let frame = publish_one(&mut p, 0);
         assert!(Frame::parse(&frame).unwrap().simulation());
+    }
+
+    #[test]
+    fn a_rebuilt_template_keeps_a_refr_tm_per_asdu() {
+        let mut p = Publisher::new(cfg(SvProfile::F4800S2I4U4).with_time_fields(true, false)).unwrap();
+        p.set_refr_tm(UtcTime::from_unix(1, 0, TimeQuality::SYNCHRONIZED));
+        let fractions = |p: &mut Publisher| -> Vec<u32> {
+            p.publish_repeating(Instant::ZERO, &sample(1)).unwrap();
+            let frame = p.poll_transmit().unwrap().to_vec();
+            let fr = Frame::parse(&frame).unwrap();
+            let pdu = SavPduView::parse(fr.apdu, &Limits::DEFAULT).unwrap();
+            pdu.asdus().map(|a| a.unwrap().refr_tm.unwrap().fraction).collect()
+        };
+        assert_eq!(fractions(&mut p), [0, 3495]);
+        p.set_smp_synch(SmpSynch::LocalClock(200)).unwrap(); // widens the field: a rebuild
+        assert_eq!(fractions(&mut p), [0, 3495]);
     }
 }

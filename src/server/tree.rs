@@ -32,7 +32,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::common::{Fc, split_index};
+use crate::common::{Fc, TrgOps, split_index};
 use crate::model::{BType, DataAttribute, DataObject, LogicalDevice, LogicalNode};
 use crate::proto::mms::typespec::{Component, TypeSpec};
 
@@ -66,22 +66,24 @@ pub struct Variable {
     pub fc: Option<Fc>,
     /// Components, for a structure.
     pub children: Vec<Variable>,
+    /// Which triggers a write to this leaf raises, from the file's `dchg`, `qchg` and `dupd`.
+    pub trg_ops: TrgOps,
 }
 
 impl Variable {
     /// A structure node.
     pub(crate) fn structure(name: impl Into<String>, fc: Option<Fc>, children: Vec<Variable>) -> Variable {
-        Variable { name: name.into(), kind: VarKind::Structure, fc, children }
+        Variable { name: name.into(), kind: VarKind::Structure, fc, children, trg_ops: TrgOps::NONE }
     }
 
-    /// A leaf node.
+    /// A leaf node that raises no trigger.
     pub fn leaf(name: impl Into<String>, fc: Option<Fc>, btype: BType) -> Variable {
-        Variable { name: name.into(), kind: VarKind::Leaf(btype), fc, children: Vec::new() }
+        Variable { name: name.into(), kind: VarKind::Leaf(btype), fc, children: Vec::new(), trg_ops: TrgOps::NONE }
     }
 
     /// An array node of `count` elements shaped like `element`.
     pub(crate) fn array(name: impl Into<String>, fc: Option<Fc>, count: u32, element: Variable) -> Variable {
-        Variable { name: name.into(), kind: VarKind::Array(count), fc, children: alloc::vec![element] }
+        Variable { name: name.into(), kind: VarKind::Array(count), fc, children: alloc::vec![element], trg_ops: TrgOps::NONE }
     }
 
     /// True when this node has named components.
@@ -391,7 +393,11 @@ pub fn phy_com_addr(name: impl Into<String>, fc: Option<Fc>) -> Variable {
 fn attribute_variable(a: &DataAttribute, fc: Fc) -> Variable {
     let element = if a.children.is_empty() {
         // …except `PhyComAddr`, whose shape is fixed by the standard rather than by the file.
-        if a.btype == BType::PhyComAddr { phy_com_addr(a.name.clone(), Some(fc)) } else { Variable::leaf(a.name.clone(), Some(fc), a.btype.clone()) }
+        if a.btype == BType::PhyComAddr {
+            phy_com_addr(a.name.clone(), Some(fc))
+        } else {
+            Variable { trg_ops: a.trg_ops, ..Variable::leaf(a.name.clone(), Some(fc), a.btype.clone()) }
+        }
     } else {
         Variable::structure(a.name.clone(), Some(fc), a.children.iter().map(|c| attribute_variable(c, fc)).collect())
     };

@@ -175,8 +175,9 @@ pub struct ControlRequest {
     /// `origin` — who is asking.
     pub origin: Origin,
     /// `ctlNum` — the sequence number tying a select, an operate and its termination
-    /// together. Every request of one control sequence carries the same number.
-    pub ctl_num: u8,
+    /// together. Every request of one control sequence carries the same number. `None` when a
+    /// device's `Oper` has no such component.
+    pub ctl_num: Option<u8>,
     /// `T` — when the client issued this.
     pub t: UtcTime,
     /// `Test` — this is a test command; a server not in test mode must refuse it.
@@ -188,7 +189,7 @@ pub struct ControlRequest {
 impl ControlRequest {
     /// A request with the defaults a tool wants: remote control, no checks, not a test.
     pub fn new(ctl_val: Value, ctl_num: u8, t: UtcTime) -> ControlRequest {
-        ControlRequest { ctl_val, oper_tm: None, origin: Origin::default(), ctl_num, t, test: false, check: Check::NONE }
+        ControlRequest { ctl_val, oper_tm: None, origin: Origin::default(), ctl_num: Some(ctl_num), t, test: false, check: Check::NONE }
     }
 
     /// The `Oper` / `SBOw` structure.
@@ -199,7 +200,9 @@ impl ControlRequest {
             members.push(Value::UtcTime(tm));
         }
         members.push(self.origin.to_value());
-        members.push(Value::Unsigned(u64::from(self.ctl_num)));
+        if let Some(n) = self.ctl_num {
+            members.push(Value::Unsigned(u64::from(n)));
+        }
         members.push(Value::UtcTime(self.t));
         members.push(Value::Boolean(self.test));
         members.push(self.check.to_value());
@@ -240,10 +243,10 @@ impl ControlRequest {
         // An `Oper` echoed by a device without `ctlNum` is a valid `Oper`, and refusing it
         // turns a command termination into an unrecognised report.
         let ctl_num = match members.get(at) {
-            Some(Value::UtcTime(_)) | None => 0,
+            Some(Value::UtcTime(_)) | None => None,
             Some(v) => {
                 at += 1;
-                u8::try_from(v.as_u64().ok_or_else(bad)?).map_err(|_| bad())?
+                Some(u8::try_from(v.as_u64().ok_or_else(bad)?).map_err(|_| bad())?)
             }
         };
         let t = members.get(at).ok_or_else(bad)?.as_utc_time().ok_or_else(bad)?;
@@ -510,11 +513,11 @@ pub enum CommandTermination {
 
 impl CommandTermination {
     /// The `ctlNum` this termination belongs to, which is how a client with several commands
-    /// in flight tells them apart.
-    pub fn ctl_num(&self) -> u8 {
+    /// in flight tells them apart. `None` when the device's `Oper` carries none.
+    pub fn ctl_num(&self) -> Option<u8> {
         match self {
             CommandTermination::Positive { request, .. } => request.ctl_num,
-            CommandTermination::Negative { error, .. } => error.ctl_num,
+            CommandTermination::Negative { error, .. } => Some(error.ctl_num),
         }
     }
 
@@ -524,6 +527,17 @@ impl CommandTermination {
             CommandTermination::Positive { control_object, .. } => control_object,
             CommandTermination::Negative { error, .. } => &error.control_object,
         }
+    }
+
+    /// Whether this is the answer to command `ctl_num` on `object` (`LD/LN$CO$DO`).
+    ///
+    /// Both have to agree: `ctlNum` has 256 values, and two objects operated by one client
+    /// reuse them. A device that leaves out either one is matched on the other.
+    pub fn answers(&self, object: &str, ctl_num: u8) -> bool {
+        let named = self.control_object();
+        let named = ["$Oper", "$SBOw", "$SBO", "$Cancel"].iter().find_map(|a| named.strip_suffix(a)).unwrap_or(named);
+        let same_object = named.is_empty() || named == object || (!named.contains('/') && object.split_once('/').is_some_and(|(_, item)| item == named));
+        same_object && self.ctl_num().is_none_or(|n| n == ctl_num)
     }
 
     /// True when the command succeeded.
@@ -581,7 +595,8 @@ mod tests {
             Check::NONE.to_value(),
         ]);
         let r = ControlRequest::from_value(&v).unwrap();
-        assert_eq!((r.ctl_num, r.t, r.oper_tm), (0, now(), None));
+        assert_eq!((r.ctl_num, r.t, r.oper_tm), (None, now(), None));
+        assert_eq!(r.to_value(), v, "and it re-encodes without one");
         assert_eq!(r.ctl_val, Value::Boolean(true));
     }
 
@@ -592,7 +607,7 @@ mod tests {
         assert_eq!(v.members().map(<[Value]>::len), Some(5));
         let back = ControlRequest::from_value(&v).unwrap();
         assert_eq!(back.check, Check::NONE, "a cancel asks for no checks because it carries none");
-        assert_eq!((back.ctl_num, back.ctl_val), (9, Value::Boolean(true)));
+        assert_eq!((back.ctl_num, back.ctl_val), (Some(9), Value::Boolean(true)));
     }
 
     #[test]
@@ -664,7 +679,7 @@ mod tests {
         let r = ControlRequest::new(Value::Boolean(true), 7, now());
         let positive = CommandTermination::Positive { control_object: String::from("IED1LD0/CSWI1$CO$Pos$Oper"), request: r.clone() };
         assert!(positive.is_positive());
-        assert_eq!(positive.ctl_num(), 7);
+        assert_eq!(positive.ctl_num(), Some(7));
         let negative = CommandTermination::Negative {
             error: LastApplError {
                 control_object: String::from("IED1LD0/CSWI1$CO$Pos$Oper"),
@@ -675,7 +690,7 @@ mod tests {
             request: Some(r),
         };
         assert!(!negative.is_positive());
-        assert_eq!((negative.ctl_num(), negative.control_object()), (7, "IED1LD0/CSWI1$CO$Pos$Oper"));
+        assert_eq!((negative.ctl_num(), negative.control_object()), (Some(7), "IED1LD0/CSWI1$CO$Pos$Oper"));
     }
 
     /// Every value, at every edition: the table in [`AddCause::for_edition`], row by row.

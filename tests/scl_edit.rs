@@ -574,3 +574,79 @@ proptest! {
         prop_assert_eq!(d.as_str(), FIXTURE);
     }
 }
+
+// --- Addresses in files that spell them differently -------------------------------------------
+
+/// One IED with the GOOSE block `gcb` and `entry` as its `GSE` element.
+fn with_gse(entry: &str) -> String {
+    format!(
+        "<SCL xmlns=\"http://www.iec.ch/61850/2003/SCL\" version=\"2007\" revision=\"B\" release=\"4\">\n  <Header id=\"h\"/>\n  <Communication>\n    \
+         <SubNetwork name=\"S\">\n      <ConnectedAP iedName=\"A\" apName=\"P\">\n        {entry}\n      </ConnectedAP>\n    </SubNetwork>\n  </Communication>\n  \
+         <IED name=\"A\"><AccessPoint name=\"P\"><Server><LDevice inst=\"L\"><LN0 lnClass=\"LLN0\" inst=\"\" lnType=\"T\">\
+         <GSEControl name=\"g\" datSet=\"d\"/></LN0></LDevice></Server></AccessPoint></IED>\n  \
+         <DataTypeTemplates><LNodeType id=\"T\" lnClass=\"LLN0\"/></DataTypeTemplates>\n</SCL>\n"
+    )
+}
+
+fn gse_address() -> GseAddress {
+    GseAddress { mac: MacAddr::parse("01-0C-CD-01-00-07").unwrap(), appid: 7, vlan_id: 5, vlan_priority: 6, min_time_ms: Some(4), max_time_ms: Some(1000) }
+}
+
+/// The address a loader reads back.
+fn loaded(text: &str) -> GseAddress {
+    IedModel::from_scl(text, None).unwrap().gse_control("AL/LLN0.g").unwrap().2.address.clone().unwrap()
+}
+
+#[test]
+fn times_written_over_seconds_are_still_milliseconds() {
+    for times in [
+        "<MinTime unit=\"s\">1</MinTime><MaxTime unit=\"s\">2</MaxTime>",
+        "<MinTime>1</MinTime><MaxTime/>",
+        "<MinTime unit=\"s\" multiplier=\"u\">1</MinTime><MaxTime multiplier=\"\">2</MaxTime>",
+    ] {
+        let mut d = Document::parse(with_gse(&format!(
+            "<GSE ldInst=\"L\" cbName=\"g\"><Address><P type=\"MAC-Address\">01-0C-CD-01-00-00</P><P type=\"APPID\">0001</P></Address>{times}</GSE>"
+        )))
+        .unwrap();
+        d.set_gse_address("A", "L", "g", &gse_address()).unwrap();
+        assert_eq!(loaded(d.as_str()), gse_address(), "{times}\n{}", d.as_str());
+        assert!(d.as_str().contains("multiplier=\"m\">4</MinTime>"), "{}", d.as_str());
+    }
+}
+
+#[test]
+fn an_empty_element_takes_several_children_in_schema_order() {
+    for (entry, indent) in [
+        ("<GSE ldInst=\"L\" cbName=\"g\"/>", "        "),
+        ("<GSE ldInst=\"L\" cbName=\"g\"><Address/></GSE>", "        "),
+        ("<GSE ldInst=\"L\" cbName=\"g\"><Address></Address></GSE>", "        "),
+    ] {
+        let text = with_gse(entry);
+        let mut d = Document::parse(text.as_str()).unwrap();
+        d.set_gse_address("A", "L", "g", &gse_address()).unwrap();
+        assert_eq!(loaded(d.as_str()), gse_address(), "{entry}\n{}", d.as_str());
+        assert!(!d.as_str().lines().any(|l| l.trim().is_empty()), "no blank lines:\n{}", d.as_str());
+        assert!(d.undo());
+        assert_eq!(d.as_str(), text);
+        let _ = indent;
+    }
+    // Issued back to front, written in the schema's order.
+    let mut d = Document::parse("<SCL><GSE/></SCL>").unwrap();
+    d.edit("x", |tx| {
+        let g = tx.root().child("GSE").unwrap();
+        for name in ["MaxTime", "MinTime", "Address"] {
+            tx.insert(g, &NewElement::new(name));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let at = |n: &str| d.as_str().find(n).unwrap();
+    assert!(at("<Address") < at("<MinTime") && at("<MinTime") < at("<MaxTime"), "{}", d.as_str());
+}
+
+#[test]
+fn an_address_the_schema_forbids_is_not_written() {
+    let mut d = Document::parse(with_gse("<GSE ldInst=\"L\" cbName=\"g\"/>")).unwrap();
+    assert!(d.set_gse_address("A", "L", "g", &GseAddress { vlan_priority: 8, ..gse_address() }).is_err());
+    assert!(d.set_gse_address("A", "L", "g", &GseAddress { vlan_id: 0x1000, ..gse_address() }).is_err());
+}

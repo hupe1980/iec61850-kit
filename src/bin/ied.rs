@@ -14,12 +14,28 @@
 
 // Timestamps and rates are cast to `f64` only to be printed; the precision a `u64`
 // nanosecond count loses past 2^52 is 104 days of sub-nanosecond digits nobody reads.
-#![allow(clippy::print_stdout, clippy::print_stderr, clippy::cast_precision_loss)]
+#![allow(clippy::cast_precision_loss)]
 
+/// The standard macros panic when the other end of the pipe is gone; `ied … | head` is not a
+/// crash. These three take their place in every module below.
+macro_rules! print {
+    ($($t:tt)*) => { $crate::write_stdout(format_args!($($t)*), "") };
+}
+macro_rules! println {
+    ($($t:tt)*) => { $crate::write_stdout(format_args!($($t)*), "\n") };
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => { $crate::write_stderr(format_args!("{}\n", format_args!($($t)*))) };
+}
+
+#[path = "ied/json.rs"]
+mod json;
 #[path = "ied/scl_edit.rs"]
 mod scl_edit;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -28,14 +44,16 @@ use iec61850_kit::common::{Edition, EntryTime, Fc, Instant, Limits, TimeQuality,
 use iec61850_kit::model::IedModel;
 use iec61850_kit::pcap::{Capture, Writer};
 use iec61850_kit::proto::data::{Typed, Value as IedValue};
-use iec61850_kit::proto::ethernet::{ETHERTYPE_GOOSE, ETHERTYPE_GSE_MGMT, ETHERTYPE_SV, Frame, FrameHeader, MacAddr, VlanTag};
+use iec61850_kit::proto::ethernet::{ETHERTYPE_GOOSE, ETHERTYPE_GSE_MGMT, ETHERTYPE_SV, Frame, FrameAddress, FrameHeader, MacAddr, VlanTag};
 use iec61850_kit::proto::goose::{GoosePduView, Subscriber as GooseSubscriber, SubscriberConfig, SubscriberEvent, SubscriptionKey};
 use iec61850_kit::proto::mms::control::{Check, ControlModel, OriginCategory};
 use iec61850_kit::proto::mms::file;
 use iec61850_kit::proto::mms::report::{OptFlds, ReasonCode, Report, TrgOps};
 use iec61850_kit::proto::mms::typespec::TypeSpec;
 use iec61850_kit::proto::sv::le::PhsMeas1;
-use iec61850_kit::proto::sv::{ChannelValue, Publisher, PublisherConfig, SavPduView, SmpMod, SmpSynch, StreamConfig, StreamKey, SvProfile};
+use iec61850_kit::proto::sv::{
+    ChannelValue, Publisher, PublisherConfig, SavPduView, SmpMod, SmpSynch, StreamConfig, StreamKey, StreamState, Subscriber as SvSubscriber, SvProfile,
+};
 use iec61850_kit::scl::{self, LoadOptions};
 use iec61850_kit::server::{DirectoryStore, Ied, Server};
 
@@ -89,6 +107,11 @@ COMMANDS:
 
 Every command answers -h / --help with its own usage.
 
+Exit codes: 0 done; 1 refused, failed, or a check found something; 2 wrong command line.
+
+--json prints JSON Lines — one object per line, with a `type` — instead of text, for
+goose sniff, sv monitor, mms browse, mms read, mms report and scl validate.
+
 Live interfaces need CAP_NET_RAW on Linux — grant it to the binary with
 `sudo setcap cap_net_raw+ep $(command -v ied)` rather than running as root — or access to
 /dev/bpf* on macOS. The capability is dropped as soon as the interface is open.
@@ -117,7 +140,8 @@ Live options (goose sniff, sv monitor):
     --intg-pd <MS>          integrity period; also turns the integrity trigger on
     --gi                    request a general interrogation after enabling
     --model <direct|sbo|direct-enhanced|sbo-enhanced>
-                            control model of the object (default direct)
+                            control model of the object (default: what --scd says, else what
+                            the server's ctlModel says; an error if it cannot be read)
     --orcat <0-8>           originator category (default 3, remote control)
     --orident <TEXT>        originator identifier (default `ied`)
     --synchro, --interlock  ask the server to run these checks before operating
@@ -200,9 +224,122 @@ Live options (goose sniff, sv monitor):
     --gm <HEX>          publish gmIdentity, 8 octets as 16 hex digits
     --refr-tm           publish refrTm on every ASDU
     --iface <IF>        send on this interface instead of writing a capture
+    --synch <none|local|global>
+                        what smpSynch claims about the clock (default: global in a capture,
+                        none on an interface, where nothing vouches for this machine's clock)
     --launch-time       hand each frame to the kernel with its launch time (SO_TXTIME;
                         needs an etf or taprio qdisc on the interface)
 ";
+
+/// Text on its way to a terminal, with its control characters made visible. Names and strings
+/// come from whoever sent the frame, and an escape sequence in one would let a stranger on the
+/// LAN rewrite what the operator sees. A tab passes, and so does a line break if `breaks`.
+struct Visible<W> {
+    out: W,
+    breaks: bool,
+    result: std::io::Result<()>,
+}
+
+impl<W: std::io::Write> std::fmt::Write for Visible<W> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let mut rest = text;
+        while self.result.is_ok() && !rest.is_empty() {
+            let hidden = rest.char_indices().find(|&(_, c)| c.is_control() && c != '\t' && !(self.breaks && c == '\n'));
+            let (plain, after) = rest.split_at(hidden.map_or(rest.len(), |(at, _)| at));
+            self.result = self.out.write_all(plain.as_bytes());
+            rest = after;
+            if let Some((_, c)) = hidden {
+                self.result = std::mem::replace(&mut self.result, Ok(())).and_then(|()| write!(self.out, "{}", c.escape_default()));
+                rest = after.strip_prefix(c).unwrap_or_default();
+            }
+        }
+        if self.result.is_ok() { Ok(()) } else { Err(std::fmt::Error) }
+    }
+}
+
+fn write_visible(out: impl std::io::Write, text: std::fmt::Arguments<'_>, breaks: bool, end: &str) -> std::io::Result<()> {
+    let mut visible = Visible { out, breaks, result: Ok(()) };
+    let formatted = visible.write_fmt(text);
+    visible.result?;
+    formatted.map_err(std::io::Error::other)?;
+    visible.out.write_all(end.as_bytes())
+}
+
+/// Write one line, or a part of one, to standard output: a line break inside `text` is made
+/// visible too, so a name cannot forge a second line. A reader that has gone away ends the
+/// command: it has what it wanted. Any other failure — a full disk behind a redirection — is one.
+fn write_stdout(text: std::fmt::Arguments<'_>, end: &str) {
+    stdout_result(write_visible(std::io::stdout().lock(), text, false, end));
+}
+
+/// Write a document as it is.
+fn write_document(text: &[u8]) {
+    let mut out = std::io::stdout().lock();
+    stdout_result(out.write_all(text).and_then(|()| out.flush()));
+}
+
+fn stdout_result(result: std::io::Result<()>) {
+    match result {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(e) => {
+            eprintln!("ied: standard output: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Write to standard error; when that fails there is nowhere left to say so.
+fn write_stderr(text: std::fmt::Arguments<'_>) {
+    let _ = write_visible(std::io::stderr().lock(), text, true, "");
+}
+
+/// A command line that asks for something `ied` cannot do.
+#[derive(Debug)]
+struct Usage(String);
+
+impl From<String> for Usage {
+    fn from(message: String) -> Usage {
+        Usage(message)
+    }
+}
+
+impl From<&str> for Usage {
+    fn from(message: &str) -> Usage {
+        Usage(String::from(message))
+    }
+}
+
+/// Why a command did not succeed. The exit code follows from it, so a script can tell "fix the
+/// call" from "the answer is no".
+#[derive(Debug)]
+enum CliError {
+    /// Exit code 2.
+    Usage(String),
+    /// Exit code 1: refused, not found, not reachable, or a check that found something.
+    Failed(String),
+}
+
+impl From<Usage> for CliError {
+    fn from(Usage(message): Usage) -> CliError {
+        CliError::Usage(message)
+    }
+}
+
+impl From<String> for CliError {
+    fn from(message: String) -> CliError {
+        CliError::Failed(message)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(message: &str) -> CliError {
+        CliError::Failed(String::from(message))
+    }
+}
+
+/// The commands that have a `--json`.
+const JSON_COMMANDS: [&str; 6] = ["goose sniff", "sv monitor", "mms browse", "mms read", "mms report", "scl validate"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -210,28 +347,49 @@ fn main() -> ExitCode {
     // `ied <command> … --help` prints that command's usage, wherever the flag stands — and is
     // never taken for a file name.
     if words.len() > 1 && words.iter().any(|w| matches!(*w, "-h" | "--help")) {
-        print!("{}", help_for(&words));
+        write_document(help_for(&words).as_bytes());
         return ExitCode::SUCCESS;
     }
-    let result = match words.as_slice() {
+    match dispatch(&words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Failed(e)) => {
+            eprintln!("ied: {e}");
+            ExitCode::FAILURE
+        }
+        Err(CliError::Usage(e)) => {
+            eprintln!("ied: {e}\n\n{}", short_usage(&words));
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn dispatch(words: &[&str]) -> Result<(), CliError> {
+    let json = words.contains(&"--json");
+    let words: Vec<&str> = words.iter().copied().filter(|w| *w != "--json").collect();
+    let command = command_of(&words);
+    if json && !JSON_COMMANDS.contains(&command.as_str()) {
+        return Err(Usage(format!("--json is an option of {}", JSON_COMMANDS.join(", "))).into());
+    }
+    check_positionals(&command, &words)?;
+    match words.as_slice() {
         [] | ["-h" | "--help" | "help"] => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
+            write_document(USAGE.as_bytes());
+            Ok(())
         }
         ["--version" | "-V"] => {
             println!("ied {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            Ok(())
         }
-        ["goose", "sniff", rest @ ..] => goose_sniff_cmd(rest),
+        ["goose", "sniff", rest @ ..] => goose_sniff_cmd(rest, json),
         ["goose", "publish", rest @ ..] => goose_publish(rest),
-        ["mms", "sniff", file] => file_arg(file).and_then(mms_sniff),
+        ["mms", "sniff", file] => mms_sniff(file_arg(file)?),
         ["mms", "identify", host, rest @ ..] => mms_identify(host, rest),
         ["mms", "status", host, rest @ ..] => mms_status(host, rest),
-        ["mms", "browse", host, rest @ ..] => mms_browse(host, rest),
+        ["mms", "browse", host, rest @ ..] => mms_browse(host, rest, json),
         ["mms", "tariff", host, node, start, end, unit, rest @ ..] => mms_tariff(host, node, start, end, unit, rest),
-        ["mms", "read", host, reference, rest @ ..] => mms_read(host, reference, rest),
+        ["mms", "read", host, reference, rest @ ..] => mms_read(host, reference, rest, json),
         ["mms", "write", host, reference, value, rest @ ..] => mms_write(host, reference, value, rest),
-        ["mms", "report", host, rest @ ..] => mms_report(host, rest),
+        ["mms", "report", host, rest @ ..] => mms_report(host, rest, json),
         ["mms", "rcb", host, reference, rest @ ..] => mms_rcb(host, reference, rest),
         ["mms", "control", host, reference, value, rest @ ..] => mms_control(host, reference, value, rest),
         ["mms", "type", host, reference, rest @ ..] => mms_type(host, reference, rest),
@@ -240,30 +398,98 @@ fn main() -> ExitCode {
         ["mms", "put", host, local, remote, rest @ ..] => mms_put(host, local, remote, rest),
         ["mms", "log", host, log, rest @ ..] => mms_log(host, log, rest),
         ["mms", "sg", host, rest @ ..] => mms_setting_groups(host, rest),
-        ["sv", "monitor", rest @ ..] => sv_monitor_cmd(rest),
-        ["pcap", "info", file] => file_arg(file).and_then(pcap_info),
-        ["scl", "validate", file, rest @ ..] => file_arg(file).and_then(|f| scl_validate(f, rest)),
-        ["scl", "show", file, rest @ ..] => file_arg(file).and_then(|f| scl_show(f, rest.first().copied())),
-        ["scl", "subs", file, ied, rest @ ..] => file_arg(file).and_then(|f| scl_subs(f, ied, rest)),
-        ["scl", "edit", file, rest @ ..] => file_arg(file).and_then(|f| scl_edit::run(f, rest)),
+        ["sv", "monitor", rest @ ..] => sv_monitor_cmd(rest, json),
+        ["pcap", "info", file] => pcap_info(file_arg(file)?),
+        ["scl", "validate", file, rest @ ..] => scl_validate(file_arg(file)?, rest, json),
+        ["scl", "show", file] => scl_show(file_arg(file)?, None),
+        ["scl", "show", file, ied] => scl_show(file_arg(file)?, Some(ied)),
+        ["scl", "subs", file, ied, rest @ ..] => scl_subs(file_arg(file)?, ied, rest),
+        ["scl", "edit", file, rest @ ..] => scl_edit::run(file_arg(file)?, rest),
         ["mu", rest @ ..] => mu_cmd(rest),
-        ["sim", file, rest @ ..] => file_arg(file).and_then(|f| simulate(f, rest)),
-        other => Err(format!("unknown command `{}`\n\n{USAGE}", other.join(" "))),
+        ["sim", file, rest @ ..] => simulate(file_arg(file)?, rest),
+        // A command that exists, with more after it than it takes.
+        _ if !usage_lines(&command).is_empty() => Err(Usage(format!("unexpected argument `{}`", words.last().unwrap_or(&""))).into()),
+        other => Err(Usage(format!("unknown command `{}`", other.join(" "))).into()),
+    }
+}
+
+/// The command `words` name: `mms read`, or a word on its own for `mu` and `sim`.
+fn command_of(words: &[&str]) -> String {
+    let take = if matches!(words.first(), Some(&("mu" | "sim"))) { 1 } else { 2 };
+    words.iter().take_while(|w| !w.starts_with('-')).take(take).copied().collect::<Vec<_>>().join(" ")
+}
+
+/// The lines of [`USAGE`] that show how `command` is called, without their descriptions. A
+/// first word alone — `mms` — gives every command under it.
+fn usage_lines(command: &str) -> Vec<&'static str> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+    USAGE
+        .lines()
+        .skip_while(|l| *l != "COMMANDS:")
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.strip_prefix("    ").filter(|l| !l.starts_with(' ')))
+        .filter(|l| l.strip_prefix(command).is_some_and(|rest| rest.starts_with(' ')))
+        .map(|l| l.split("  ").next().unwrap_or(l))
+        .collect()
+}
+
+/// What follows a usage error: how this command is called, and where the rest is.
+fn short_usage(words: &[&str]) -> String {
+    let words: Vec<&str> = words.iter().copied().filter(|w| *w != "--json").collect();
+    let command = command_of(&words);
+    let (lines, help) = match (usage_lines(&command), words.first()) {
+        (lines, _) if !lines.is_empty() => (lines, format!("ied {command} --help")),
+        (_, Some(first)) => (usage_lines(first), String::from("ied --help")),
+        _ => (Vec::new(), String::from("ied --help")),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("ied: {e}");
-            ExitCode::FAILURE
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        let _ = writeln!(out, "{} ied {l}", if i == 0 { "usage:" } else { "      " });
+    }
+    let _ = write!(out, "`{help}` lists the options");
+    out
+}
+
+/// Name the first required argument that is missing, from the usage line itself so the two
+/// cannot disagree. A command with several forms checks its own.
+fn check_positionals(command: &str, words: &[&str]) -> Result<(), Usage> {
+    let lines = usage_lines(command);
+    let ([line], true) = (lines.as_slice(), command.contains(' ') || command == "sim") else { return Ok(()) };
+    let skip = command.split(' ').count();
+    for (i, name) in line.split(' ').enumerate().skip(skip).take_while(|(_, w)| w.starts_with('<')) {
+        match words.get(i) {
+            // `--nope` where a file belongs has a message of its own, from `file_arg`.
+            Some(w) if w.starts_with("--") && name.starts_with("<FILE") => {}
+            Some(w) if !w.starts_with("--") => {}
+            _ => return Err(Usage(format!("missing {name}"))),
         }
     }
+    Ok(())
+}
+
+/// A span of seconds from the command line. A year is more than any command here waits for,
+/// and far below where adding it to a clock would overflow.
+fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
+    const MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+    text.parse()
+        .ok()
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .filter(|d| *d <= MAX)
+        .ok_or_else(|| format!("{flag} needs a number of seconds from 0 to {}, not `{text}`", MAX.as_secs()))
+}
+
+/// A number that divides or multiplies a rate, so zero is not one.
+fn positive(flag: &str, text: &str) -> Result<u32, String> {
+    text.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("{flag} needs a positive whole number, not `{text}`"))
 }
 
 /// A positional file argument, refused when it looks like an option: `ied mu --help` must
 /// never write a capture called `--help`.
-fn file_arg(file: &str) -> Result<&str, String> {
+fn file_arg(file: &str) -> Result<&str, Usage> {
     if file.starts_with('-') {
-        return Err(format!("expected a file name, found the option `{file}` (see --help)"));
+        return Err(Usage(format!("expected a file name, found the option `{file}`")));
     }
     Ok(file)
 }
@@ -327,7 +553,7 @@ struct LiveOptions {
 
 /// Split `--iface`, `--duration`, `--write`, `--promiscuous` and `--group` out of `args`; the
 /// rest is the command's own options.
-fn live_options<'a>(args: &[&'a str]) -> Result<(Option<LiveOptions>, Vec<&'a str>), String> {
+fn live_options<'a>(args: &[&'a str]) -> Result<(Option<LiveOptions>, Vec<&'a str>), Usage> {
     let mut live = LiveOptions { iface: String::new(), duration: Duration::from_secs(10), write: None, promiscuous: false, groups: Vec::new() };
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -335,7 +561,7 @@ fn live_options<'a>(args: &[&'a str]) -> Result<(Option<LiveOptions>, Vec<&'a st
         let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
         match *arg {
             "--iface" => live.iface = value()?.to_string(),
-            "--duration" => live.duration = Duration::from_secs_f64(value()?.parse().map_err(|_| "--duration needs seconds".to_string())?),
+            "--duration" => live.duration = seconds("--duration", value()?)?,
             "--write" => live.write = Some(file_arg(value()?)?.to_string()),
             "--promiscuous" => live.promiscuous = true,
             "--group" => {
@@ -348,18 +574,18 @@ fn live_options<'a>(args: &[&'a str]) -> Result<(Option<LiveOptions>, Vec<&'a st
     Ok((if live.iface.is_empty() { None } else { Some(live) }, rest))
 }
 
-/// Listen on an interface for the configured time and keep what arrived as a capture file,
-/// which the command then judges exactly as it judges one it was given.
-fn capture_live(live: &LiveOptions, options: iec61850_kit::net::LinkOptions) -> Result<String, String> {
+/// Listen on an interface for the configured time and keep what arrived as a capture, which the
+/// command then judges exactly as it judges one it was given. Only `--write` makes a file.
+fn capture_live(live: &LiveOptions, options: iec61850_kit::net::LinkOptions) -> Result<Capture, String> {
     use iec61850_kit::net::{Link, drop_capabilities};
     let options = live.groups.iter().fold(options, |o, g| o.join(*g));
     let mut link = Link::open(&live.iface, &options.promiscuous(live.promiscuous)).map_err(|e| format!("{}: {e}", live.iface))?;
     drop_capabilities().map_err(|e| e.to_string())?;
-    let path = live.write.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("ied-live-{}.pcap", std::process::id())).display().to_string());
-    let mut out = Writer::create(&path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = live.write.as_ref().map(|path| Writer::create(path).map_err(|e| format!("{path}: {e}"))).transpose()?;
+    let mut capture = Capture::default();
     eprintln!("listening on {} ({}, {:?}) for {:.1} s", link.interface(), link.mac(), link.receive_path(), live.duration.as_secs_f64());
     let end = std::time::Instant::now() + live.duration;
-    let (mut frames, mut truncated) = (0u64, 0u64);
+    let mut truncated = 0u64;
     loop {
         let left = end.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -372,71 +598,102 @@ fn capture_live(live: &LiveOptions, options: iec61850_kit::net::LinkOptions) -> 
             continue;
         }
         let ts = rx.wire_time.map_or(rx.at.0, |w| u64::try_from(w.secs).unwrap_or(0).saturating_mul(1_000_000_000).saturating_add(u64::from(w.nanos)));
-        out.write(ts, rx.frame).map_err(|e| e.to_string())?;
-        frames += 1;
+        if let Some(out) = &mut out {
+            out.write(ts, rx.frame).map_err(|e| e.to_string())?;
+        }
+        capture.frames.push((ts, rx.frame.to_vec()));
     }
-    out.finish().map_err(|e| e.to_string())?;
+    if let Some(out) = out {
+        out.finish().map_err(|e| e.to_string())?;
+    }
     let stats = link.stats().map_err(|e| e.to_string())?;
     eprintln!(
-        "captured {frames} frame(s){}{}",
+        "captured {} frame(s){}{}",
+        capture.frames.len(),
         if truncated > 0 { format!(", {truncated} truncated (not decoded)") } else { String::new() },
         if stats.dropped > 0 { format!(", {} dropped by the kernel", stats.dropped) } else { String::new() }
     );
-    Ok(path)
+    Ok(capture)
 }
 
-fn goose_sniff_cmd(args: &[&str]) -> Result<(), String> {
+fn goose_sniff_cmd(args: &[&str], json: bool) -> Result<(), CliError> {
     let (live, rest) = live_options(args)?;
-    match (live, rest.as_slice()) {
-        (Some(live), []) => {
-            let path = capture_live(&live, iec61850_kit::net::LinkOptions::goose())?;
-            let result = goose_sniff(&path);
-            if live.write.is_none() {
-                let _ = std::fs::remove_file(&path);
-            }
-            result
-        }
-        (None, [file]) => goose_sniff(file_arg(file)?),
-        _ => Err(String::from("usage: ied goose sniff (<FILE.pcap> | --iface <IF> [--duration S] [--write FILE])")),
-    }
+    let capture = match (live, rest.as_slice()) {
+        (Some(live), []) => capture_live(&live, iec61850_kit::net::LinkOptions::goose())?,
+        (None, [file]) => read(file_arg(file)?)?,
+        (None, []) => return Err(Usage::from("a capture file or --iface is needed").into()),
+        (_, [.., extra]) => return Err(Usage(format!("unexpected argument `{extra}`")).into()),
+    };
+    goose_sniff(&capture, json);
+    Ok(())
 }
 
-fn sv_monitor_cmd(args: &[&str]) -> Result<(), String> {
+fn sv_monitor_cmd(args: &[&str], json: bool) -> Result<(), CliError> {
     let (live, rest) = live_options(args)?;
     if let Some(live) = live {
-        let path = capture_live(&live, iec61850_kit::net::LinkOptions::sv())?;
-        let result = sv_monitor(&path, &rest);
-        if live.write.is_none() {
-            let _ = std::fs::remove_file(&path);
-        }
-        return result;
+        let options = SvOptions::parse(&rest)?;
+        return sv_monitor(&capture_live(&live, iec61850_kit::net::LinkOptions::sv())?, &options, json);
     }
-    let (file, options) = rest.split_first().ok_or("usage: ied sv monitor (<FILE.pcap> | --iface <IF>) [OPTIONS]")?;
-    sv_monitor(file_arg(file)?, options)
+    let (file, options) = rest.split_first().ok_or(Usage::from("a capture file or --iface is needed"))?;
+    let (file, options) = (file_arg(file)?, SvOptions::parse(options)?);
+    sv_monitor(&read(file)?, &options, json)
+}
+
+struct PublishOptions<'a> {
+    iface: &'a str,
+    scd: &'a str,
+    ied: Option<&'a str>,
+    gocb: &'a str,
+    values: Vec<&'a str>,
+    duration: Duration,
+}
+
+impl<'a> PublishOptions<'a> {
+    fn parse(args: &[&'a str]) -> Result<PublishOptions<'a>, Usage> {
+        let mut o = PublishOptions { iface: "", scd: "", ied: None, gocb: "", values: Vec::new(), duration: Duration::from_secs(10) };
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
+            match *arg {
+                "--iface" => o.iface = value()?,
+                "--scd" => o.scd = file_arg(value()?)?,
+                "--ied" => o.ied = Some(value()?),
+                "--gocb" => o.gocb = value()?,
+                "--value" => o.values.push(value()?),
+                "--duration" => o.duration = seconds("--duration", value()?)?,
+                other => return Err(Usage(format!("unknown option `{other}`"))),
+            }
+        }
+        for (flag, given) in [("--iface <IF>", o.iface), ("--scd <FILE>", o.scd), ("--gocb <REF>", o.gocb)] {
+            if given.is_empty() {
+                return Err(Usage(format!("missing {flag}")));
+            }
+        }
+        if !o.gocb.contains('.') {
+            return Err(Usage::from("--gocb is LD/LN.name, for example IED1LD0/LLN0.gcbTrip"));
+        }
+        Ok(o)
+    }
+}
+
+/// Say on standard error what a file asks a publisher for and will not get.
+fn warn_unsupported(model: &IedModel) {
+    for ld in &model.logical_devices {
+        for ln in &ld.logical_nodes {
+            for g in ln.gse_controls.iter().filter(|g| g.fixed_offs) {
+                eprintln!("ied: {}/{}.{}: fixedOffs is not supported; publishing the variable-length encoding", ld.name, ln.name, g.name);
+            }
+        }
+    }
 }
 
 /// `ied goose publish` — one GOOSE control block of an SCD, on a live interface.
-fn goose_publish(args: &[&str]) -> Result<(), String> {
+fn goose_publish(args: &[&str]) -> Result<(), CliError> {
     use iec61850_kit::net::{Link, LinkOptions, drop_capabilities};
-    let (mut iface, mut scd, mut ied, mut gocb, mut values, mut duration) = (None, None, None, None, Vec::new(), Duration::from_secs(10));
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
-        match *arg {
-            "--iface" => iface = Some(value()?),
-            "--scd" => scd = Some(file_arg(value()?)?),
-            "--ied" => ied = Some(value()?),
-            "--gocb" => gocb = Some(value()?),
-            "--value" => values.push(value()?),
-            "--duration" => duration = Duration::from_secs_f64(value()?.parse().map_err(|_| "--duration needs seconds".to_string())?),
-            other => return Err(format!("unknown option `{other}`")),
-        }
-    }
-    let (Some(iface), Some(scd), Some(gocb)) = (iface, scd, gocb) else {
-        return Err(String::from("usage: ied goose publish --iface <IF> --scd <FILE> --gocb <LD/LN.name> [--value V]…"));
-    };
+    let PublishOptions { iface, scd, ied, gocb, values, duration } = PublishOptions::parse(args)?;
     let xml = std::fs::read_to_string(scd).map_err(|e| format!("{scd}: {e}"))?;
     let model = scl::Scl::parse(&xml).and_then(|s| s.model(ied)).map_err(|e| format!("{scd}: {e}"))?;
+    warn_unsupported(&model);
     let served = Ied::new(model).map_err(|e| e.to_string())?;
     let (ld_ln, name) = gocb.split_once('.').ok_or("--gocb is LD/LN.name, for example IED1LD0/LLN0.gcbTrip")?;
     let block_ref = format!("{ld_ln}$GO${name}");
@@ -448,7 +705,7 @@ fn goose_publish(args: &[&str]) -> Result<(), String> {
         .map(iec61850_kit::server::ServedDataSet::references)
         .ok_or("the control block has no data set")?;
     if !values.is_empty() && values.len() != members.len() {
-        return Err(format!("{} --value given, the data set has {} members", values.len(), members.len()));
+        return Err(format!("{} --value given, the data set has {} members", values.len(), members.len()).into());
     }
     let mut data = Vec::with_capacity(members.len());
     for (k, m) in members.iter().enumerate() {
@@ -492,9 +749,42 @@ fn read(file: &str) -> Result<Capture, String> {
     Capture::read(file).map_err(|e| format!("{file}: {e}"))
 }
 
-fn goose_sniff(file: &str) -> Result<(), String> {
-    let capture = read(file)?;
+/// The timeline of a capture: a clock that only runs forwards for the state machines, whatever
+/// the capturing host's did, and the time each frame claims for the reader.
+struct Timeline {
+    start: u64,
+    now: Instant,
+}
 
+impl Timeline {
+    fn new(capture: &Capture) -> Timeline {
+        Timeline { start: capture.frames.first().map_or(0, |(t, _)| *t), now: Instant::ZERO }
+    }
+
+    /// Milliseconds since the first frame; negative when the clock was set back.
+    fn millis(&self, ts: u64) -> f64 {
+        (i128::from(ts) - i128::from(self.start)) as f64 / 1e6
+    }
+
+    fn advance(&mut self, ts: u64) -> Instant {
+        self.now = self.now.max(Instant(ts.saturating_sub(self.start)));
+        self.now
+    }
+}
+
+/// What a frame claims to be, whether or not the rest of it parses.
+fn claims(frame: &[u8], ethertype: u16) -> bool {
+    FrameAddress::peek(frame).is_some_and(|a| a.ethertype == ethertype)
+}
+
+/// A subscriber event for `--json`: its name, and its details as the library prints them.
+fn event_json(ms: f64, stream: Option<&str>, event: &impl std::fmt::Debug) -> String {
+    let detail = format!("{event:?}");
+    let name = detail.split([' ', '(', '{']).next().unwrap_or_default();
+    json::Object::line("event").float("time_ms", ms).maybe(stream, |o, s| o.str("stream", s)).str("event", name).str("detail", &detail).end()
+}
+
+fn goose_sniff(capture: &Capture, json: bool) {
     // Pass one finds the streams; pass two runs the library's own subscriber over each of
     // them, so what the sniffer reports about a frame is what a subscribing IED would
     // decide about it — replays included.
@@ -511,70 +801,137 @@ fn goose_sniff(file: &str) -> Result<(), String> {
     }
     let mut subs: Vec<GooseSubscriber> = keys.iter().map(|k| GooseSubscriber::new(SubscriberConfig::new(k.clone()))).collect();
 
-    let t0 = capture.frames.first().map_or(0, |(t, _)| *t);
+    let mut time = Timeline::new(capture);
     let mut n = 0u64;
     let mut malformed = 0u64;
     for (ts, frame) in &capture.frames {
-        let Ok(fr) = Frame::parse(frame) else { continue };
-        if fr.ethertype != ETHERTYPE_GOOSE {
+        if !claims(frame, ETHERTYPE_GOOSE) {
             continue;
         }
-        let at = (ts - t0) as f64 / 1e6;
-        let Ok(p) = GoosePduView::parse(fr.apdu) else {
-            malformed += 1;
-            println!("{at:>10.3}ms malformed GOOSE");
-            continue;
+        let at = time.millis(*ts);
+        let parsed = Frame::parse(frame).and_then(|fr| Ok((GoosePduView::parse(fr.apdu)?, fr)));
+        let (p, fr) = match parsed {
+            Ok(both) => both,
+            Err(e) => {
+                malformed += 1;
+                if json {
+                    println!("{}", json::Object::line("malformed").float("time_ms", at).str("error", &e.to_string()).end());
+                } else {
+                    println!("{at:>10.3}ms malformed GOOSE: {e}");
+                }
+                continue;
+            }
         };
         n += 1;
         let flags =
             [if p.simulation { "sim " } else { "" }, if p.nds_com { "ndsCom " } else { "" }, if p.member_count_matches() { "" } else { "COUNT-MISMATCH " }]
                 .concat();
-        println!(
-            "{at:>10.3}ms {} appid={:#06x} stNum={} sqNum={} tal={}ms conf={} members={} {}t={}",
-            p.gocb_ref, fr.appid, p.st_num, p.sq_num, p.time_allowed_to_live, p.conf_rev, p.num_dat_set_entries, flags, p.t
-        );
+        if json {
+            println!("{}", goose_frame_json(at, &fr, &p));
+        } else {
+            println!(
+                "{at:>10.3}ms {} appid={:#06x} stNum={} sqNum={} tal={}ms conf={} members={} {}t={}",
+                p.gocb_ref, fr.appid, p.st_num, p.sq_num, p.time_allowed_to_live, p.conf_rev, p.num_dat_set_entries, flags, p.t
+            );
+        }
         let Some(i) = keys.iter().position(|k| k.dst == fr.dst && k.appid == fr.appid && k.gocb_ref == p.gocb_ref) else { continue };
         let Some(sub) = subs.get_mut(i) else { continue };
-        let now = Instant(ts - t0);
+        let now = time.advance(*ts);
         sub.on_frame(now, frame);
         sub.on_timeout(now);
         while let Some(e) = sub.poll_event() {
             // A state change and a retransmission are already on the line above; what the
             // state machine adds is the verdict on everything else.
-            if !matches!(e, SubscriberEvent::NewState { .. } | SubscriberEvent::Retransmission { .. }) {
+            if matches!(e, SubscriberEvent::NewState { .. } | SubscriberEvent::Retransmission { .. }) {
+                continue;
+            }
+            if json {
+                println!("{}", event_json(at, Some(p.gocb_ref), &e));
+            } else {
                 println!("{:>12} {e:?}", "!");
             }
         }
     }
 
     for (k, sub) in keys.iter().zip(&subs) {
-        let s = sub.stats();
-        println!("{} {} appid={:#06x}", k.dst, k.gocb_ref, k.appid);
-        println!(
-            "  accepted={} states={} retransmissions={} replays={} expiries={} malformed={} member-count={} sim-mismatch={}",
-            s.accepted, s.state_changes, s.retransmissions, s.replays, s.expiries, s.malformed, s.member_count_mismatches, s.simulation_mismatches
-        );
-        if s.state_gaps > 0 {
-            // States the publisher sent while this subscription was live and that never
-            // arrived: a gap here is lost protection signalling, not a decoding detail.
-            println!("  state gaps={} ({} state changes never arrived)", s.state_gaps, s.states_missed);
-        }
-        if let Some(d) = sub.deltas() {
-            // The reduced feature set the GOOSE intrusion-detection literature selects,
-            // computed by the subscriber on its way to a verdict rather than by a second
-            // parser on a mirror port.
-            println!(
-                "  last deltas: stDiff={} sqDiff={} arrival={:.3}ms t={:.3}ms sinceChange={:.3}ms",
-                d.st_diff,
-                d.sq_diff,
-                d.arrival_delta as f64 / 1e6,
-                d.t_delta as f64 / 1e6,
-                d.since_state_change as f64 / 1e6
-            );
-        }
+        print_goose_stream(k, sub, json);
     }
-    println!("{n} GOOSE frames in {} stream(s){}", keys.len(), if malformed > 0 { format!(", {malformed} malformed") } else { String::new() });
-    Ok(())
+    if json {
+        println!("{}", json::Object::line("summary").int("frames", n).int("streams", keys.len()).int("malformed", malformed).end());
+    } else {
+        println!("{n} GOOSE frames in {} stream(s){}", keys.len(), if malformed > 0 { format!(", {malformed} malformed") } else { String::new() });
+    }
+}
+
+/// The counters of one stream.
+fn print_goose_stream(k: &SubscriptionKey, sub: &GooseSubscriber, json: bool) {
+    let s = sub.stats();
+    if json {
+        println!(
+            "{}",
+            json::Object::line("stream")
+                .str("dst", &k.dst.to_string())
+                .int("appid", k.appid)
+                .str("gocb_ref", &k.gocb_ref)
+                .int("accepted", s.accepted)
+                .int("state_changes", s.state_changes)
+                .int("retransmissions", s.retransmissions)
+                .int("replays", s.replays)
+                .int("expiries", s.expiries)
+                .int("malformed", s.malformed)
+                .int("member_count_mismatches", s.member_count_mismatches)
+                .int("simulation_mismatches", s.simulation_mismatches)
+                .int("state_gaps", s.state_gaps)
+                .int("states_missed", s.states_missed)
+                .int("time_allowed_to_live_capped", s.time_allowed_to_live_capped)
+                .end()
+        );
+        return;
+    }
+    println!("{} {} appid={:#06x}", k.dst, k.gocb_ref, k.appid);
+    println!(
+        "  accepted={} states={} retransmissions={} replays={} expiries={} malformed={} member-count={} sim-mismatch={}",
+        s.accepted, s.state_changes, s.retransmissions, s.replays, s.expiries, s.malformed, s.member_count_mismatches, s.simulation_mismatches
+    );
+    if s.state_gaps > 0 {
+        // States the publisher sent while this subscription was live and that never
+        // arrived: a gap here is lost protection signalling, not a decoding detail.
+        println!("  state gaps={} ({} state changes never arrived)", s.state_gaps, s.states_missed);
+    }
+    if s.time_allowed_to_live_capped > 0 {
+        println!("  timeAllowedtoLive capped={} (longer than a subscriber waits)", s.time_allowed_to_live_capped);
+    }
+    if let Some(d) = sub.deltas() {
+        // The reduced feature set the GOOSE intrusion-detection literature selects,
+        // computed by the subscriber on its way to a verdict rather than by a second
+        // parser on a mirror port.
+        println!(
+            "  last deltas: stDiff={} sqDiff={} arrival={:.3}ms t={:.3}ms sinceChange={:.3}ms",
+            d.st_diff,
+            d.sq_diff,
+            d.arrival_delta as f64 / 1e6,
+            d.t_delta as f64 / 1e6,
+            d.since_state_change as f64 / 1e6
+        );
+    }
+}
+
+fn goose_frame_json(at: f64, fr: &Frame<'_>, p: &GoosePduView<'_>) -> String {
+    json::Object::line("frame")
+        .float("time_ms", at)
+        .str("dst", &fr.dst.to_string())
+        .int("appid", fr.appid)
+        .str("gocb_ref", p.gocb_ref)
+        .int("st_num", p.st_num)
+        .int("sq_num", p.sq_num)
+        .int("time_allowed_to_live_ms", p.time_allowed_to_live)
+        .int("conf_rev", p.conf_rev)
+        .int("members", p.num_dat_set_entries)
+        .bool("member_count_matches", p.member_count_matches())
+        .bool("simulation", p.simulation)
+        .bool("nds_com", p.nds_com)
+        .str("t", &p.t.to_string())
+        .end()
 }
 
 /// `ied mms sniff` — the whole OSI stack over a capture.
@@ -582,33 +939,38 @@ fn goose_sniff(file: &str) -> Result<(), String> {
 /// MMS does not run on TCP; it runs on ACSE over presentation over session over COTP over
 /// TPKT over TCP. Printing what a capture holds means decoding all six, which is what makes
 /// this a useful check on the stack as well as a useful tool.
-fn mms_sniff(file: &str) -> Result<(), String> {
+fn mms_sniff(file: &str) -> Result<(), CliError> {
     use iec61850_kit::proto::osi::cotp::Tpdu;
     use iec61850_kit::proto::osi::presentation::Ppdu;
     use iec61850_kit::proto::osi::session::Spdu;
-    use iec61850_kit::proto::osi::tpkt;
 
     let capture = read(file)?;
-    let t0 = capture.frames.first().map_or(0, |(t, _)| *t);
-    // One TPKT reader per direction: a header may arrive in a segment of its own.
-    let (mut to_server, mut to_client) = (tpkt::Reader::new(), tpkt::Reader::new());
+    let time = Timeline::new(&capture);
+    let mut flows: HashMap<FlowKey, Flow> = HashMap::new();
+    let mut gaps = 0u64;
     let mut tally = MmsTally::default();
     let mut printed = 0u32;
 
     for (ts, frame) in &capture.frames {
-        let Some((to_srv, payload)) = tcp_payload(frame) else { continue };
-        let reader = if to_srv { &mut to_server } else { &mut to_client };
-        reader.push(payload);
+        let Some(segment) = TcpSegment::parse(frame) else { continue };
+        let to_srv = match (segment.key.dst.1, segment.key.src.1) {
+            (MMS_PORT, _) => true,
+            (_, MMS_PORT) => false,
+            _ => continue,
+        };
+        let flow = flows.entry(segment.key).or_default();
+        gaps += u64::from(flow.push(&segment));
+        let at = time.millis(*ts);
         loop {
-            let tpdu = match reader.next_tpdu() {
+            let tpdu = match flow.reader.next_tpdu() {
                 Ok(Some(t)) => t.to_vec(),
                 Ok(None) => break,
                 Err(e) => {
-                    println!("  not a TPKT stream: {e}");
+                    println!("{at:>10.3}ms not a TPKT stream: {e}");
+                    flow.lose_sync();
                     break;
                 }
             };
-            let at = (ts - t0) as f64 / 1e6;
             let arrow = if to_srv { "->" } else { "<-" };
             let Ok(cotp) = Tpdu::parse(&tpdu) else {
                 tally.malformed += 1;
@@ -674,12 +1036,9 @@ fn mms_sniff(file: &str) -> Result<(), String> {
             }
         }
     }
-    println!("{} request(s), {} response(s), {} report(s), {} value(s)", tally.requests, tally.responses, tally.reports, tally.values);
-    if tally.iec_reports > 0 || tally.terminations > 0 {
-        println!("  of those, {} IEC 61850 report(s) and {} command termination(s)", tally.iec_reports, tally.terminations);
-    }
-    if tally.malformed > 0 {
-        println!("{} PDU(s) did not decode", tally.malformed);
+    tally.print();
+    if gaps > 0 {
+        println!("{gaps} gap(s) where the capture is missing TCP segments");
     }
     Ok(())
 }
@@ -695,6 +1054,18 @@ struct MmsTally {
     terminations: u64,
     values: usize,
     malformed: u64,
+}
+
+impl MmsTally {
+    fn print(&self) {
+        println!("{} request(s), {} response(s), {} report(s), {} value(s)", self.requests, self.responses, self.reports, self.values);
+        if self.iec_reports > 0 || self.terminations > 0 {
+            println!("  of those, {} IEC 61850 report(s) and {} command termination(s)", self.iec_reports, self.terminations);
+        }
+        if self.malformed > 0 {
+            println!("{} PDU(s) did not decode", self.malformed);
+        }
+    }
 }
 
 /// Print one presentation data value: an ACSE APDU in context 1, an MMS PDU anywhere else.
@@ -898,28 +1269,123 @@ fn variable(s: &iec61850_kit::proto::mms::VariableSpecification<'_>, total: usiz
     }
 }
 
-/// The TCP payload of an Ethernet frame, and whether it is going to port 102.
-///
-/// The IP total length is what bounds the payload: a bare ACK is padded to the 60-octet
-/// Ethernet minimum, and reading that padding as data would put six zero octets into a TPKT
-/// reader.
-fn tcp_payload(frame: &[u8]) -> Option<(bool, &[u8])> {
-    if frame.len() < 34 || u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]) != 0x0800 || *frame.get(23)? != 6 {
-        return None;
+/// Where MMS listens.
+const MMS_PORT: u16 = 102;
+
+/// One direction of one TCP connection. An IPv4 address sits in the first four octets.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FlowKey {
+    src: ([u8; 16], u16),
+    dst: ([u8; 16], u16),
+}
+
+struct TcpSegment<'a> {
+    key: FlowKey,
+    seq: u32,
+    syn: bool,
+    payload: &'a [u8],
+}
+
+impl<'a> TcpSegment<'a> {
+    /// The TCP segment of an Ethernet frame: IPv4 or IPv6, behind any VLAN tags. A fragment is
+    /// not one.
+    ///
+    /// The IP length is what bounds the payload: a bare ACK is padded to the 60-octet Ethernet
+    /// minimum, and reading that padding as data would put six zero octets into a TPKT reader.
+    fn parse(frame: &'a [u8]) -> Option<TcpSegment<'a>> {
+        fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+            Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]))
+        }
+        fn address(b: &[u8]) -> [u8; 16] {
+            let mut out = [0; 16];
+            out.iter_mut().zip(b).for_each(|(o, b)| *o = *b);
+            out
+        }
+        let mut at = 12;
+        while matches!(u16_at(frame, at)?, 0x8100 | 0x88A8) {
+            at += 4;
+        }
+        let ip = frame.get(at + 2..)?;
+        let (src, dst, tcp) = match u16_at(frame, at)? {
+            0x0800 => {
+                if *ip.get(9)? != 6 || u16_at(ip, 6)? & 0x3FFF != 0 {
+                    return None;
+                }
+                let end = usize::from(u16_at(ip, 2)?).min(ip.len());
+                (ip.get(12..16)?, ip.get(16..20)?, ip.get(usize::from(ip.first()? & 0x0F) * 4..end)?)
+            }
+            0x86DD => {
+                if *ip.get(6)? != 6 {
+                    return None;
+                }
+                let end = (40 + usize::from(u16_at(ip, 4)?)).min(ip.len());
+                (ip.get(8..24)?, ip.get(24..40)?, ip.get(40..end)?)
+            }
+            _ => return None,
+        };
+        let payload = tcp.get(usize::from(tcp.get(12)? >> 4) * 4..)?;
+        Some(TcpSegment {
+            key: FlowKey { src: (address(src), u16_at(tcp, 0)?), dst: (address(dst), u16_at(tcp, 2)?) },
+            seq: u32::from_be_bytes([*tcp.get(4)?, *tcp.get(5)?, *tcp.get(6)?, *tcp.get(7)?]),
+            syn: tcp.get(13)? & 0x02 != 0,
+            payload,
+        })
     }
-    let ip_end = 14 + usize::from(u16::from_be_bytes([*frame.get(16)?, *frame.get(17)?]));
-    let tcp = 14 + usize::from(frame.get(14)? & 0x0F) * 4;
-    let data_off = usize::from(frame.get(tcp + 12)? >> 4) * 4;
-    let payload = frame.get(tcp + data_off..ip_end.min(frame.len()))?;
-    if payload.is_empty() {
-        return None;
+}
+
+/// The TPKT stream of one [`FlowKey`]. A header may arrive in a segment of its own, a segment
+/// may arrive twice, and a capture may miss one.
+#[derive(Default)]
+struct Flow {
+    reader: iec61850_kit::proto::osi::tpkt::Reader,
+    /// The sequence number of the next new octet.
+    next: Option<u32>,
+    /// Whether the reader stands at a known place in the stream. When it does not, a segment
+    /// that starts with a TPKT header is where it can begin again.
+    in_sync: bool,
+}
+
+impl Flow {
+    /// Take the octets of `segment` that are new; `true` if some before them are missing.
+    fn push(&mut self, segment: &TcpSegment<'_>) -> bool {
+        if segment.syn {
+            *self = Flow { next: Some(segment.seq.wrapping_add(1)), in_sync: true, ..Flow::default() };
+            return false;
+        }
+        if segment.payload.is_empty() {
+            return false;
+        }
+        let mut gap = false;
+        let mut payload = segment.payload;
+        if let Some(next) = self.next {
+            // Signed distance on the sequence circle: how far this segment starts behind.
+            let behind = next.wrapping_sub(segment.seq).cast_signed();
+            if behind < 0 {
+                gap = true;
+                self.lose_sync();
+            } else {
+                match payload.get(usize::try_from(behind).unwrap_or(usize::MAX)..) {
+                    Some(new) if !new.is_empty() => payload = new,
+                    _ => return false,
+                }
+            }
+        }
+        self.next = Some(segment.seq.wrapping_add(u32::try_from(segment.payload.len()).unwrap_or(0)));
+        self.in_sync |= payload.starts_with(&[3, 0]);
+        if self.in_sync {
+            self.reader.push(payload);
+        }
+        gap
     }
-    let dst_port = u16::from_be_bytes([*frame.get(tcp + 2)?, *frame.get(tcp + 3)?]);
-    Some((dst_port == 102, payload))
+
+    fn lose_sync(&mut self) {
+        self.reader = iec61850_kit::proto::osi::tpkt::Reader::new();
+        self.in_sync = false;
+    }
 }
 
 /// `mms type` — what a variable is, straight from the server.
-fn mms_type(host: &str, reference: &str, args: &[&str]) -> Result<(), String> {
+fn mms_type(host: &str, reference: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
     let spec = c.variable_type(reference, o.fc).map_err(|e| format!("{reference}: {e}"))?;
@@ -954,7 +1420,7 @@ fn print_type(spec: &TypeSpec, depth: usize) {
 }
 
 /// `mms files` — what the server has, and how big.
-fn mms_files(host: &str, args: &[&str]) -> Result<(), String> {
+fn mms_files(host: &str, args: &[&str]) -> Result<(), CliError> {
     // A leading non-flag argument is the directory to list.
     let (dir, rest) = split_leading(args);
     let o = mms_options(rest)?;
@@ -969,7 +1435,7 @@ fn mms_files(host: &str, args: &[&str]) -> Result<(), String> {
 }
 
 /// `mms get` — pull a file off the server, to a path or to stdout.
-fn mms_get(host: &str, path: &str, args: &[&str]) -> Result<(), String> {
+fn mms_get(host: &str, path: &str, args: &[&str]) -> Result<(), CliError> {
     let (out, rest) = split_leading(args);
     let o = mms_options(rest)?;
     let mut c = mms_connect(host, &o)?;
@@ -978,15 +1444,14 @@ fn mms_get(host: &str, path: &str, args: &[&str]) -> Result<(), String> {
         std::fs::write(file, &data).map_err(|e| format!("{file}: {e}"))?;
         println!("{} octets -> {file}", data.len());
     } else {
-        use std::io::Write as _;
-        std::io::stdout().write_all(&data).map_err(|e| e.to_string())?;
+        write_document(&data);
     }
     let _ = c.release();
     Ok(())
 }
 
 /// `mms put` — send a local file to the server (ACSI `SetFile`, MMS `ObtainFile`).
-fn mms_put(host: &str, local: &str, remote: &str, args: &[&str]) -> Result<(), String> {
+fn mms_put(host: &str, local: &str, remote: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
     c.set_file_path(std::path::Path::new(local), remote).map_err(|e| format!("{remote}: {e}"))?;
@@ -997,7 +1462,7 @@ fn mms_put(host: &str, local: &str, remote: &str, args: &[&str]) -> Result<(), S
 }
 
 /// `mms log` — a log's entries, oldest first, and optionally its control block.
-fn mms_log(host: &str, log: &str, args: &[&str]) -> Result<(), String> {
+fn mms_log(host: &str, log: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
     let mut from = EntryTime::default();
@@ -1039,7 +1504,7 @@ fn mms_log(host: &str, log: &str, args: &[&str]) -> Result<(), String> {
 }
 
 /// `mms sg` — the setting group control block, and the two things you do to it.
-fn mms_setting_groups(host: &str, args: &[&str]) -> Result<(), String> {
+fn mms_setting_groups(host: &str, args: &[&str]) -> Result<(), CliError> {
     let (reference, rest) = split_leading(args);
     let o = mms_options(rest)?;
     let mut c = mms_connect(host, &o)?;
@@ -1072,32 +1537,13 @@ fn mms_setting_groups(host: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Split off a leading positional argument (anything that is not a `--flag`).
 /// `sim` — serve an engineering file's IEDs as real MMS servers.
 ///
 /// This is the shape the whole design points at: the SCL file *is* the configuration, so a
 /// simulator is the file plus a socket and nothing else — no generated model, no build step,
 /// no second description of the same IED to keep in step with the first.
-fn simulate(file: &str, args: &[&str]) -> Result<(), String> {
-    let mut o = SimOptions::default();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
-        match *arg {
-            "--ied" => o.ied = Some(value()?.to_string()),
-            "--bind" => o.bind = value()?.to_string(),
-            "--port" => o.port = value()?.parse().map_err(|_| "--port needs a number".to_string())?,
-            "--files" => o.files = Some(value()?.to_string()),
-            "--writable" => o.writable = true,
-            "--edition" => o.edition = Some(parse_edition(value()?)?),
-            "--log-db" => o.log_db = Some(value()?.to_string()),
-            "--password" => o.password = Some(value()?.to_string()),
-            "--iface" => o.iface = Some(value()?.to_string()),
-            "--freq" => o.freq = value()?.parse().map_err(|_| "--freq needs a number".to_string())?,
-            other => return Err(format!("unknown option `{other}`")),
-        }
-    }
-
+fn simulate(file: &str, args: &[&str]) -> Result<(), CliError> {
+    let o = SimOptions::parse(args)?;
     let xml = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let scl = scl::Scl::parse(&xml).map_err(|e| format!("{file}: {e}"))?;
     let names: Vec<String> = match &o.ied {
@@ -1105,7 +1551,7 @@ fn simulate(file: &str, args: &[&str]) -> Result<(), String> {
         None => scl.ied_names(),
     };
     if names.is_empty() {
-        return Err(format!("{file}: no IED to serve"));
+        return Err(format!("{file}: no IED to serve").into());
     }
     if let Some(dir) = &o.files {
         guard_files_root(dir, file, o.log_db.as_deref())?;
@@ -1114,6 +1560,9 @@ fn simulate(file: &str, args: &[&str]) -> Result<(), String> {
     let mut servers = Vec::new();
     for (n, name) in names.iter().enumerate() {
         let model = scl.model(Some(name)).map_err(|e| format!("{name}: {e}"))?;
+        if o.iface.is_some() {
+            warn_unsupported(&model);
+        }
         // A file the loader had to work around still serves; saying so is the point of the
         // diagnostics, and refusing would make `sim` useless on the files that need it most.
         for d in &model.diagnostics {
@@ -1170,7 +1619,7 @@ fn simulate(file: &str, args: &[&str]) -> Result<(), String> {
     }
     for h in handles {
         if let Ok(Err(e)) = h.join() {
-            return Err(e.to_string());
+            return Err(e.to_string().into());
         }
     }
     Ok(())
@@ -1298,6 +1747,31 @@ impl Default for SimOptions {
     }
 }
 
+impl SimOptions {
+    fn parse(args: &[&str]) -> Result<SimOptions, Usage> {
+        let mut o = SimOptions::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
+            match *arg {
+                "--ied" => o.ied = Some(value()?.to_string()),
+                "--bind" => o.bind = value()?.to_string(),
+                "--port" => o.port = value()?.parse().map_err(|_| "--port needs a number from 0 to 65535".to_string())?,
+                "--files" => o.files = Some(value()?.to_string()),
+                "--writable" => o.writable = true,
+                "--edition" => o.edition = Some(parse_edition(value()?)?),
+                "--log-db" => o.log_db = Some(value()?.to_string()),
+                "--password" => o.password = Some(value()?.to_string()),
+                "--iface" => o.iface = Some(value()?.to_string()),
+                "--freq" => o.freq = positive("--freq", value()?)?,
+                other => return Err(Usage(format!("unknown option `{other}`"))),
+            }
+        }
+        Ok(o)
+    }
+}
+
+/// Split off a leading positional argument (anything that is not a `--flag`).
 fn split_leading<'a>(args: &'a [&'a str]) -> (Option<&'a str>, &'a [&'a str]) {
     if let Some((first, rest)) = args.split_first()
         && !first.starts_with("--")
@@ -1307,33 +1781,149 @@ fn split_leading<'a>(args: &'a [&'a str]) -> (Option<&'a str>, &'a [&'a str]) {
     (None, args)
 }
 
-fn sv_monitor(file: &str, args: &[&str]) -> Result<(), String> {
-    let mut freq = 50u32;
-    let mut rate: Option<u32> = None;
-    let mut scd: Option<&str> = None;
-    let mut ied: Option<&str> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
-        match *arg {
-            "--freq" => freq = value()?.parse().map_err(|_| "--freq needs a number".to_string())?,
-            "--rate" => rate = Some(value()?.parse().map_err(|_| "--rate needs a number".to_string())?),
-            "--scd" => scd = Some(value()?),
-            "--ied" => ied = Some(value()?),
-            other => return Err(format!("unknown option `{other}`")),
+/// The options of `sv monitor`, live or not.
+struct SvOptions<'a> {
+    freq: u32,
+    rate: Option<u32>,
+    scd: Option<&'a str>,
+    ied: Option<&'a str>,
+}
+
+impl<'a> SvOptions<'a> {
+    fn parse(args: &[&'a str]) -> Result<SvOptions<'a>, Usage> {
+        let mut o = SvOptions { freq: 50, rate: None, scd: None, ied: None };
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
+            match *arg {
+                "--freq" => o.freq = positive("--freq", value()?)?,
+                "--rate" => o.rate = Some(positive("--rate", value()?)?),
+                "--scd" => o.scd = Some(file_arg(value()?)?),
+                "--ied" => o.ied = Some(value()?),
+                other => return Err(Usage(format!("unknown option `{other}`"))),
+            }
+        }
+        if o.ied.is_some() && o.scd.is_none() {
+            return Err(Usage::from("--ied only means something with --scd"));
+        }
+        Ok(o)
+    }
+}
+
+/// What one pass over a capture found besides the samples.
+struct SvPass {
+    /// The first events, printed under the streams. With `--json` every event is a line of its
+    /// own as it happens and this stays empty.
+    events: Vec<String>,
+    further: u64,
+    frames: u64,
+    malformed: u64,
+}
+
+/// Run the library's own state machine over a capture: what the tool reports is exactly what a
+/// subscribing IED would see, not a second implementation of the same checks.
+///
+/// `last`, one slot per stream, keeps the newest sample block of each.
+fn sv_pass(capture: &Capture, sub: &mut SvSubscriber, json: bool, last: &mut [(u16, Vec<u8>)]) -> SvPass {
+    const SHOWN: usize = 20;
+    let mut pass = SvPass { events: Vec::new(), further: 0, frames: 0, malformed: 0 };
+    let mut time = Timeline::new(capture);
+    for (ts, frame) in &capture.frames {
+        if claims(frame, ETHERTYPE_SV) {
+            pass.frames += 1;
+            // Counted here and not taken from the subscriber, which sees only the streams it
+            // is configured for.
+            let sound = Frame::parse(frame).is_ok_and(|fr| SavPduView::parse(fr.apdu, &Limits::DEFAULT).is_ok_and(|p| p.asdus().all(|a| a.is_ok())));
+            pass.malformed += u64::from(!sound);
+        }
+        let at = time.millis(*ts);
+        sub.on_frame(time.advance(*ts), frame, |s| {
+            if let Some(slot) = last.get_mut(s.stream) {
+                slot.0 = s.asdu.smp_cnt;
+                slot.1.clear();
+                slot.1.extend_from_slice(s.asdu.sample);
+            }
+        });
+        while let Some(e) = sub.poll_event() {
+            if json {
+                println!("{}", event_json(at, None, &e));
+            } else if pass.events.len() < SHOWN {
+                pass.events.push(format!("  {at:>10.3}ms {e:?}"));
+            } else {
+                pass.further += 1;
+            }
         }
     }
-    if ied.is_some() && scd.is_none() {
-        return Err(String::from("--ied only means something with --scd"));
+    pass.further += sub.events_dropped();
+    pass
+}
+
+impl SvPass {
+    fn print(&self, streams: usize, json: bool) {
+        if json {
+            let line = json::Object::line("summary").int("frames", self.frames).int("streams", streams).int("malformed", self.malformed);
+            println!("{}", line.int("events_dropped", self.further).end());
+            return;
+        }
+        if !self.events.is_empty() {
+            println!("events:");
+            for e in &self.events {
+                println!("{e}");
+            }
+        }
+        if self.further > 0 {
+            println!("{} further event(s) not shown", self.further);
+        }
+        if self.malformed > 0 {
+            println!("{} malformed frame(s)", self.malformed);
+        }
     }
-    if let Some(path) = scd {
-        return sv_monitor_from_scl(file, path, ied, freq);
+}
+
+/// The counters of one stream that are zero when all is well.
+fn sv_troubles(st: &StreamState) -> [(&'static str, u64); 6] {
+    [
+        ("duplicates", st.duplicates),
+        ("out_of_order", st.out_of_order),
+        ("rate_mismatches", st.rate_mismatches),
+        ("conf_rev_dropped", st.conf_rev_dropped),
+        ("simulation_dropped", st.simulation_dropped),
+        ("layout_mismatches", st.layout_mismatches),
+    ]
+}
+
+fn print_sv_troubles(st: &StreamState) {
+    let seen: Vec<String> = sv_troubles(st).iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{}={n}", name.replace('_', " "))).collect();
+    if !seen.is_empty() {
+        println!("  {}", seen.join(" "));
     }
-    let capture = read(file)?;
-    let found = discover_streams(&capture);
-    if found.is_empty() {
-        println!("no sampled values in {file}");
-        return Ok(());
+}
+
+fn sv_stream_json(key: &StreamKey, wrap: u32, st: &StreamState) -> json::Object {
+    let line = json::Object::line("stream")
+        .str("sv_id", &key.sv_id)
+        .int("appid", key.appid)
+        .str("dst", &key.dst.to_string())
+        .int("samples_per_second", wrap)
+        .maybe(st.conf_rev, |o, v| o.int("conf_rev", v))
+        .int("frames", st.frames)
+        .int("asdus", st.asdus)
+        .maybe(st.last_smp_cnt, |o, v| o.int("last_smp_cnt", v))
+        .maybe(st.smp_synch, |o, v| o.int("smp_synch", v.to_u8()))
+        .maybe(st.gm_identity, |o, v| o.str("gm_identity", &json::hex(&v)))
+        .int("gaps", st.gaps)
+        .int("samples_lost", st.samples_lost);
+    sv_troubles(st).into_iter().fold(line, |o, (name, n)| o.int(name, n))
+}
+
+fn sv_monitor(capture: &Capture, o: &SvOptions<'_>, json: bool) -> Result<(), CliError> {
+    if let Some(path) = o.scd {
+        return sv_monitor_from_scl(capture, path, o, json);
+    }
+    let SvOptions { freq, rate, .. } = *o;
+    let found = discover_streams(capture);
+    if found.is_empty() && !json {
+        println!("no sampled-value stream in the capture");
     }
 
     let configs: Vec<StreamConfig> = found
@@ -1360,46 +1950,27 @@ fn sv_monitor(file: &str, args: &[&str]) -> Result<(), String> {
         })
         .collect();
 
-    // Pass two is the library's own state machine: what the tool reports is exactly what a
-    // subscribing IED would see, not a second implementation of the same checks.
-    let mut sub = iec61850_kit::proto::sv::Subscriber::new(configs).with_event_capacity(4096);
-    let t0 = capture.frames.first().map_or(0, |(t, _)| *t);
-    let mut events: Vec<String> = Vec::new();
-    for (ts, frame) in &capture.frames {
-        let now = Instant(ts.saturating_sub(t0));
-        sub.on_frame(now, frame, |_| {});
-        while let Some(e) = sub.poll_event() {
-            if events.len() < 20 {
-                events.push(format!("  {:>10.3}ms {e:?}", (ts - t0) as f64 / 1e6));
-            }
-        }
-    }
-
+    let mut sub = SvSubscriber::new(configs).with_event_capacity(4096);
+    let pass = sv_pass(capture, &mut sub, json, &mut []);
     for (i, d) in found.iter().enumerate() {
         let Some(st) = sub.state(i) else { continue };
         let per_frame = st.asdus.checked_div(st.frames).unwrap_or(0);
         let (wrap, source) = wraps.get(i).copied().unwrap_or((0, "?"));
+        if json {
+            println!("{}", sv_stream_json(&d.key, wrap, st).str("rate_source", source).end());
+            continue;
+        }
         println!("svID={} appid={:#06x} dst={} confRev={} smpCnt wraps at {wrap} ({source})", d.key.sv_id, d.key.appid, d.key.dst, d.conf_rev);
         println!(
             "  frames={} asdus={} ({per_frame}/frame) last smpCnt={:?} smpSynch={:?} gaps={} samples lost={}",
             st.frames, st.asdus, st.last_smp_cnt, st.smp_synch, st.gaps, st.samples_lost
         );
+        print_sv_troubles(st);
         if let Some(gm) = st.gm_identity {
-            println!("  grandmaster={}", gm.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().concat());
+            println!("  grandmaster={}", json::hex(&gm));
         }
     }
-    if !events.is_empty() {
-        println!("events:");
-        for e in &events {
-            println!("{e}");
-        }
-    }
-    if sub.malformed() > 0 {
-        println!("{} malformed frames", sub.malformed());
-    }
-    if sub.events_dropped() > 0 {
-        println!("{} further events not shown", sub.events_dropped());
-    }
+    pass.print(found.len(), json);
     Ok(())
 }
 
@@ -1408,10 +1979,10 @@ fn sv_monitor(file: &str, args: &[&str]) -> Result<(), String> {
 ///
 /// This is the difference between a tool that can read 9-2LE and one that can read the
 /// stream a merging unit was actually engineered to send.
-fn sv_monitor_from_scl(capture_file: &str, scl_file: &str, ied: Option<&str>, freq: u32) -> Result<(), String> {
+fn sv_monitor_from_scl(capture: &Capture, scl_file: &str, o: &SvOptions<'_>, json: bool) -> Result<(), CliError> {
     let xml = std::fs::read_to_string(scl_file).map_err(|e| format!("{scl_file}: {e}"))?;
     let scl = scl::Scl::parse(&xml).map_err(|e| e.to_string())?;
-    let names: Vec<String> = match ied {
+    let names: Vec<String> = match o.ied {
         Some(n) => vec![n.to_string()],
         None => scl.ied_names(),
     };
@@ -1425,60 +1996,53 @@ fn sv_monitor_from_scl(capture_file: &str, scl_file: &str, ied: Option<&str>, fr
             for ln in &ld.logical_nodes {
                 for cb in &ln.smv_controls {
                     let reference = format!("{}/{}.{}", ld.name, ln.name, cb.name);
-                    match model.sv_stream_config(&reference, freq) {
+                    match model.sv_stream_config(&reference, o.freq) {
                         Ok(cfg) => {
                             labels.push(format!("{name} {reference}"));
                             configs.push(cfg.with_stale_after_ms(1000));
                         }
                         // A control block with no Communication address publishes nowhere:
                         // that is a finding for `scl validate`, not a failure here.
-                        Err(e) => println!("skipping {reference}: {e}"),
+                        Err(e) => eprintln!("skipping {reference}: {e}"),
                     }
                 }
             }
         }
     }
     if configs.is_empty() {
-        return Err(format!("{scl_file} configures no addressed sampled-value stream"));
+        return Err(format!("{scl_file} configures no addressed sampled-value stream").into());
     }
 
-    let capture = read(capture_file)?;
     let n = configs.len();
-    let mut sub = iec61850_kit::proto::sv::Subscriber::new(configs).with_event_capacity(4096);
+    let mut sub = SvSubscriber::new(configs).with_event_capacity(4096);
     // The last sample block of each stream, copied out so it can be decoded for printing
     // once the run is over. The buffers are reused, so the capture pass does not grow.
     let mut last: Vec<(u16, Vec<u8>)> = vec![(0, Vec::new()); n];
-    let t0 = capture.frames.first().map_or(0, |(t, _)| *t);
-    let mut events: Vec<String> = Vec::new();
-    for (ts, frame) in &capture.frames {
-        let now = Instant(ts.saturating_sub(t0));
-        sub.on_frame(now, frame, |s| {
-            if let Some(slot) = last.get_mut(s.stream) {
-                slot.0 = s.asdu.smp_cnt;
-                slot.1.clear();
-                slot.1.extend_from_slice(s.asdu.sample);
-            }
-        });
-        while let Some(e) = sub.poll_event() {
-            if events.len() < 20 {
-                events.push(format!("  {:>10.3}ms {e:?}", (ts - t0) as f64 / 1e6));
-            }
-        }
-    }
+    let pass = sv_pass(capture, &mut sub, json, &mut last);
 
     for i in 0..n {
         let (Some(cfg), Some(st), Some(label)) = (sub.stream_config(i), sub.state(i), labels.get(i)) else { continue };
+        let sample = last.get(i).filter(|(_, s)| !s.is_empty());
+        if json {
+            let channels = cfg.layout.as_ref().zip(sample).map(|(layout, (_, sample))| {
+                json::array(layout.decode(sample).map(|(c, v)| json::Object::nested().str("name", &c.name).raw("value", &json::channel(v)).end()))
+            });
+            let line = sv_stream_json(&cfg.key, cfg.samples_per_second, st).str("control_block", label);
+            println!("{}", line.maybe(channels, |l, c| l.raw("last_sample", &c)).end());
+            continue;
+        }
         println!("{label}");
         println!(
             "  svID={} appid={:#06x} dst={} smpCnt wraps at {} frames={} asdus={} gaps={} samples lost={}",
             cfg.key.sv_id, cfg.key.appid, cfg.key.dst, cfg.samples_per_second, st.frames, st.asdus, st.gaps, st.samples_lost
         );
+        print_sv_troubles(st);
         let Some(layout) = cfg.layout.as_ref() else {
             println!("  no fixed-width data set in the file: samples stay octets");
             continue;
         };
         println!("  {} channels, {} octets per ASDU", layout.channels().len(), layout.len());
-        let Some((cnt, sample)) = last.get(i).filter(|(_, s)| !s.is_empty()) else {
+        let Some((cnt, sample)) = sample else {
             println!("  no sample of this stream in the capture");
             continue;
         };
@@ -1487,15 +2051,7 @@ fn sv_monitor_from_scl(capture_file: &str, scl_file: &str, ied: Option<&str>, fr
             println!("    {:<40} {}", c.name, show(v));
         }
     }
-    if !events.is_empty() {
-        println!("events:");
-        for e in &events {
-            println!("{e}");
-        }
-    }
-    if sub.malformed() > 0 {
-        println!("{} malformed frames", sub.malformed());
-    }
+    pass.print(n, json);
     Ok(())
 }
 
@@ -1569,13 +2125,13 @@ impl Discovered {
         match (self.smp_rate, self.smp_mod.and_then(SmpMod::from_u8)) {
             (Some(r), Some(SmpMod::SamplesPerSecond)) if r != 0 => u32::from(r),
             (Some(1), Some(SmpMod::SecondsPerSample)) => 1,
-            (Some(r), None | Some(SmpMod::SamplesPerPeriod)) if r != 0 => u32::from(r) * freq,
+            (Some(r), None | Some(SmpMod::SamplesPerPeriod)) if r != 0 => u32::from(r).saturating_mul(freq),
             _ => observed(),
         }
     }
 }
 
-fn pcap_info(file: &str) -> Result<(), String> {
+fn pcap_info(file: &str) -> Result<(), CliError> {
     let capture = read(file)?;
     let (mut goose, mut sv, mut other, mut tagged) = (0u64, 0u64, 0u64, 0u64);
     let mut gse_mgmt = 0u64;
@@ -1619,7 +2175,7 @@ struct MmsOptions {
     password: Option<String>,
     value_type: String,
     timeout: Duration,
-    seconds: u64,
+    seconds: Duration,
     local_tsel: Option<Vec<u8>>,
     remote_tsel: Option<Vec<u8>>,
     rcb: Option<String>,
@@ -1653,7 +2209,7 @@ impl Default for MmsOptions {
             password: None,
             value_type: String::from("bool"),
             timeout: Duration::from_secs(30),
-            seconds: 30,
+            seconds: Duration::from_secs(30),
             local_tsel: None,
             remote_tsel: None,
             rcb: None,
@@ -1680,7 +2236,7 @@ impl Default for MmsOptions {
     }
 }
 
-fn mms_options(args: &[&str]) -> Result<MmsOptions, String> {
+fn mms_options(args: &[&str]) -> Result<MmsOptions, Usage> {
     let mut o = MmsOptions::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -1693,8 +2249,8 @@ fn mms_options(args: &[&str]) -> Result<MmsOptions, String> {
             }
             "--password" => o.password = Some(value()?.to_string()),
             "--type" => o.value_type = value()?.to_ascii_lowercase(),
-            "--timeout" => o.timeout = Duration::from_secs(value()?.parse().map_err(|_| "--timeout needs seconds".to_string())?),
-            "--seconds" => o.seconds = value()?.parse().map_err(|_| "--seconds needs a number".to_string())?,
+            "--timeout" => o.timeout = seconds("--timeout", value()?)?,
+            "--seconds" => o.seconds = seconds("--seconds", value()?)?,
             "--local-tsel" => o.local_tsel = Some(parse_hex(value()?)?),
             "--remote-tsel" => o.remote_tsel = Some(parse_hex(value()?)?),
             "--rcb" => o.rcb = Some(value()?.to_string()),
@@ -1708,7 +2264,7 @@ fn mms_options(args: &[&str]) -> Result<MmsOptions, String> {
                     "sbo" | "sbo-normal" | "2" => ControlModel::SboNormal,
                     "direct-enhanced" | "3" => ControlModel::DirectEnhanced,
                     "sbo-enhanced" | "4" => ControlModel::SboEnhanced,
-                    other => return Err(format!("unknown control model `{other}`; use direct, sbo, direct-enhanced or sbo-enhanced")),
+                    other => return Err(Usage(format!("unknown control model `{other}`; use direct, sbo, direct-enhanced or sbo-enhanced"))),
                 });
             }
             "--orcat" => {
@@ -1728,7 +2284,7 @@ fn mms_options(args: &[&str]) -> Result<MmsOptions, String> {
             "--entries" => o.entries = value()?.parse().map_err(|_| "--entries needs a number".to_string())?,
             "--scd" => o.scd = Some(value()?.to_string()),
             "--ied" => o.ied = Some(value()?.to_string()),
-            other => return Err(format!("unknown option `{other}`")),
+            other => return Err(Usage(format!("unknown option `{other}`"))),
         }
     }
     Ok(o)
@@ -1742,7 +2298,7 @@ fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2).unwrap_or(""), 16).map_err(|e| e.to_string())).collect()
 }
 
-fn mms_connect(host: &str, o: &MmsOptions) -> Result<Client, String> {
+fn mms_connect(host: &str, o: &MmsOptions) -> Result<Client, CliError> {
     // `--scd` makes the engineering file the configuration, for the station bus as well as
     // for the process bus: the selectors, the AP-title and the AE-qualifier all come out of
     // `Communication/ConnectedAP`, and getting any of them wrong is refused at a layer whose
@@ -1754,15 +2310,15 @@ fn mms_connect(host: &str, o: &MmsOptions) -> Result<Client, String> {
             let (cfg, ip) = ClientConfig::from_scl(&scl, ied, None).map_err(|e| format!("{path}: {ied}: {e}"))?;
             if host == "-" {
                 let ip = ip.ok_or_else(|| format!("{path}: {ied} has no IP address in the file"))?;
-                return connect_with(&ip, cfg, o);
+                return Ok(connect_with(&ip, cfg, o)?);
             }
             cfg
         }
-        (Some(_), None) | (None, Some(_)) => return Err("--scd and --ied go together".to_string()),
+        (Some(_), None) | (None, Some(_)) => return Err(Usage::from("--scd and --ied go together").into()),
         (None, None) => ClientConfig::default(),
     };
     if host == "-" {
-        return Err("a host of `-` needs --scd and --ied to say where to connect".to_string());
+        return Err(Usage::from("a host of `-` needs --scd and --ied to say where to connect").into());
     }
     if let Some(t) = &o.local_tsel {
         cfg.association.local.t_sel.clone_from(t);
@@ -1770,7 +2326,7 @@ fn mms_connect(host: &str, o: &MmsOptions) -> Result<Client, String> {
     if let Some(t) = &o.remote_tsel {
         cfg.association.remote.t_sel.clone_from(t);
     }
-    connect_with(host, cfg, o)
+    Ok(connect_with(host, cfg, o)?)
 }
 
 fn connect_with(host: &str, mut cfg: ClientConfig, o: &MmsOptions) -> Result<Client, String> {
@@ -1780,10 +2336,10 @@ fn connect_with(host: &str, mut cfg: ClientConfig, o: &MmsOptions) -> Result<Cli
     Client::connect_with(host, &cfg).map_err(|e| format!("{host}: {e}"))
 }
 
-fn mms_tariff(host: &str, node: &str, start: &str, end: &str, unit: &str, args: &[&str]) -> Result<(), String> {
+fn mms_tariff(host: &str, node: &str, start: &str, end: &str, unit: &str, args: &[&str]) -> Result<(), CliError> {
     use iec61850_kit::client::TariffProfile;
     let o = mms_options(args)?;
-    let timestamp = |s: &str| s.parse::<u32>().map_err(|_| format!("expected UTC Unix seconds, got {s}"));
+    let timestamp = |s: &str| s.parse::<u32>().map_err(|_| Usage(format!("expected UTC Unix seconds, got {s}")));
     let window = timestamp(start)?..timestamp(end)?;
     let mut profile = TariffProfile::new(unit);
     if let Some(name) = o.first_price.as_deref() {
@@ -1805,7 +2361,7 @@ fn mms_tariff(host: &str, node: &str, start: &str, end: &str, unit: &str, args: 
     Ok(())
 }
 
-fn mms_identify(host: &str, args: &[&str]) -> Result<(), String> {
+fn mms_identify(host: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
     let id = c.identify().map_err(|e| e.to_string())?;
@@ -1825,7 +2381,7 @@ fn mms_identify(host: &str, args: &[&str]) -> Result<(), String> {
 /// A `Status` answer proves all six layers are up without naming a single object, which is
 /// why a supervision loop asks it and why it is the first thing to reach for when a link is
 /// suspect.
-fn mms_status(host: &str, args: &[&str]) -> Result<(), String> {
+fn mms_status(host: &str, args: &[&str]) -> Result<(), CliError> {
     use iec61850_kit::proto::mms::{vmd_logical, vmd_physical};
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
@@ -1863,49 +2419,83 @@ fn mms_status(host: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn mms_browse(host: &str, args: &[&str]) -> Result<(), String> {
+fn mms_browse(host: &str, args: &[&str], json: bool) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
     let devices = c.server_directory().map_err(|e| e.to_string())?;
-    if devices.is_empty() {
+    if devices.is_empty() && !json {
         println!("(the server reports no logical devices)");
     }
     for ld in &devices {
-        println!("{ld}");
+        if json {
+            println!("{}", json::Object::line("logical-device").str("name", ld).end());
+        } else {
+            println!("{ld}");
+        }
         let names = c.logical_device_directory(ld).map_err(|e| e.to_string())?;
         for name in &names {
-            println!("  {name}");
+            if json {
+                println!("{}", json::Object::line("variable").str("ld", ld).str("name", name).end());
+            } else {
+                println!("  {name}");
+            }
         }
-        let sets = c.data_set_directory(ld).unwrap_or_default();
+        // A server may have no data sets or refuse to list them; those are different answers.
+        let sets = c.data_set_directory(ld).unwrap_or_else(|e| {
+            eprintln!("ied: {ld}: data sets: {e}");
+            Vec::new()
+        });
         for set in &sets {
+            let members = c.data_set_members(&format!("{ld}/{set}")).unwrap_or_else(|e| {
+                eprintln!("ied: {ld}/{set}: {e}");
+                Vec::new()
+            });
+            if json {
+                let members = json::array(members.iter().map(|m| json::string(m)));
+                println!("{}", json::Object::line("data-set").str("ld", ld).str("name", set).raw("members", &members).end());
+                continue;
+            }
             println!("  data set {set}");
-            for member in c.data_set_members(ld, set).unwrap_or_default() {
+            for member in members {
                 println!("    {member}");
             }
         }
-        println!("  {} variables, {} data sets", names.len(), sets.len());
+        if !json {
+            println!("  {} variables, {} data sets", names.len(), sets.len());
+        }
+    }
+    if json {
+        println!("{}", json::Object::line("summary").int("logical_devices", devices.len()).end());
     }
     let _ = c.release();
     Ok(())
 }
 
-fn mms_read(host: &str, reference: &str, args: &[&str]) -> Result<(), String> {
+fn mms_read(host: &str, reference: &str, args: &[&str], json: bool) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
     let value = c.read(reference, o.fc).map_err(|e| format!("{reference}: {e}"))?;
-    println!("{reference} = {}", show_value(&value));
+    if json {
+        let (kind, text) = json::value(&value);
+        // A reference in MMS form names its own constraint and `--fc` had no say.
+        let fc = (!reference.contains('$')).then(|| o.fc.to_string());
+        let line = json::Object::line("value").str("reference", reference).maybe(fc, |l, fc| l.str("fc", &fc));
+        println!("{}", line.str("value_type", kind).raw("value", &text).end());
+    } else {
+        println!("{reference} = {}", show_value(&value));
+    }
     let _ = c.release();
     Ok(())
 }
 
-fn mms_write(host: &str, reference: &str, literal: &str, args: &[&str]) -> Result<(), String> {
+fn mms_write(host: &str, reference: &str, literal: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     // There is no defensible default here. ST and MX are what the process reports and a
     // conforming server refuses a write to them (IEC 61850-7-2 §5.7), so silently
     // defaulting to ST would turn a missing flag into `object-access-denied` from the
     // far end — an error about the server for a mistake in the command line.
     if !o.fc_given {
-        return Err("a write needs --fc: settings are SP or SE, configuration CF, description DC, control CO.\n       ST and MX are what the process reports; a conforming server refuses a write to them.".to_string());
+        return Err(Usage::from("a write needs --fc: settings are SP or SE, configuration CF, description DC, control CO.\n       ST and MX are what the process reports; a conforming server refuses a write to them.").into());
     }
     let value = parse_value(&o.value_type, literal)?;
     let mut c = mms_connect(host, &o)?;
@@ -1915,7 +2505,9 @@ fn mms_write(host: &str, reference: &str, literal: &str, args: &[&str]) -> Resul
     Ok(())
 }
 
-fn mms_report(host: &str, args: &[&str]) -> Result<(), String> {
+fn mms_report(host: &str, args: &[&str], json: bool) -> Result<(), CliError> {
+    // What the command is doing, as opposed to what the server said.
+    let note = |text: String| if json { eprintln!("{text}") } else { println!("{text}") };
     let o = mms_options(args)?;
     let mut c = mms_connect(host, &o)?;
 
@@ -1931,41 +2523,83 @@ fn mms_report(host: &str, args: &[&str]) -> Result<(), String> {
             settings.data_set = Some(ds.clone());
         }
         let rcb = c.enable_rcb(reference, fc, &settings).map_err(|e| format!("{reference}: {e}"))?;
-        println!("enabled {} — data set {}, {} ", rcb.reference, rcb.data_set.as_deref().unwrap_or("(none)"), describe_trg_ops(rcb.trg_ops));
+        note(format!("enabled {} — data set {}, {}", rcb.reference, rcb.data_set.as_deref().unwrap_or("(none)"), describe_trg_ops(rcb.trg_ops)));
         if o.gi {
             c.general_interrogation(reference, fc).map_err(|e| format!("{reference}: {e}"))?;
-            println!("general interrogation requested");
+            note(String::from("general interrogation requested"));
         }
     }
 
-    println!("listening for {} s", o.seconds);
-    let deadline = std::time::Instant::now() + Duration::from_secs(o.seconds);
+    note(format!("listening for {} s", o.seconds.as_secs_f64()));
+    let deadline = std::time::Instant::now() + o.seconds;
     let mut n = 0u64;
     while std::time::Instant::now() < deadline {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match c.next_unsolicited(left.min(Duration::from_millis(500))) {
             Ok(Some(Unsolicited::Report(r))) => {
                 n += 1;
-                print_report(n, &r);
+                if json {
+                    println!("{}", report_json(&r));
+                } else {
+                    print_report(n, &r);
+                }
+            }
+            Ok(Some(Unsolicited::CommandTermination(t))) if json => {
+                println!("{}", json::Object::line("command-termination").str("object", t.control_object()).bool("positive", t.is_positive()).end());
             }
             Ok(Some(Unsolicited::CommandTermination(t))) => {
                 println!("command termination {} for {}", if t.is_positive() { "+" } else { "-" }, t.control_object());
             }
             Ok(Some(Unsolicited::Other { name, values, .. })) => {
                 n += 1;
-                println!("report {n} {name} — {} values (not an IEC 61850 report)", values.len());
+                if json {
+                    let values = json::array(values.iter().map(|v| json::value(v).1));
+                    println!("{}", json::Object::line("other-report").str("name", &name).raw("values", &values).end());
+                } else {
+                    println!("report {n} {name} — {} values (not an IEC 61850 report)", values.len());
+                }
             }
             Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
     }
-    println!("{n} reports");
+    if json {
+        println!("{}", json::Object::line("summary").int("reports", n).end());
+    } else {
+        println!("{n} reports");
+    }
     if let Some(reference) = &o.rcb {
         let fc = if reference.contains("$BR$") || o.buffered { Fc::BR } else { Fc::RP };
         let _ = c.disable_rcb(reference, fc);
     }
     let _ = c.release();
     Ok(())
+}
+
+fn report_json(r: &Report) -> String {
+    let entries = json::array(r.entries.iter().map(|e| {
+        let (kind, text) = json::value(&e.value);
+        json::Object::nested()
+            .int("index", e.index)
+            .maybe(e.reference.as_deref(), |o, v| o.str("reference", v))
+            .maybe(e.reason, |o, v| o.raw("reason", &json::array(reasons(v).into_iter().map(json::string))))
+            .str("value_type", kind)
+            .raw("value", &text)
+            .end()
+    }));
+    json::Object::line("report")
+        .str("rpt_id", &r.rpt_id)
+        .maybe(r.seq_num, |o, v| o.int("sq_num", v))
+        .maybe(r.sub_seq_num, |o, v| o.int("sub_sq_num", v))
+        .bool("more_segments_follow", r.more_segments_follow)
+        .maybe(r.time_of_entry, |o, v| o.str("time_of_entry", &v.to_string()))
+        .maybe(r.data_set.as_deref(), |o, v| o.str("data_set", v))
+        .maybe(r.conf_rev, |o, v| o.int("conf_rev", v))
+        .maybe(r.buf_ovfl, |o, v| o.bool("buffer_overflow", v))
+        .maybe(r.entry_id.as_deref(), |o, v| o.str("entry_id", &json::hex(v)))
+        .int("data_set_members", r.data_set_len())
+        .raw("entries", &entries)
+        .end()
 }
 
 fn print_report(n: u64, r: &Report) {
@@ -1996,23 +2630,21 @@ fn print_report(n: u64, r: &Report) {
     }
 }
 
+fn reasons(r: ReasonCode) -> Vec<&'static str> {
+    [
+        (r.data_change(), "data change"),
+        (r.quality_change(), "quality change"),
+        (r.data_update(), "data update"),
+        (r.integrity(), "integrity"),
+        (r.general_interrogation(), "general interrogation"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect()
+}
+
 fn describe_reason(r: ReasonCode) -> String {
-    let mut parts = Vec::new();
-    if r.data_change() {
-        parts.push("data change");
-    }
-    if r.quality_change() {
-        parts.push("quality change");
-    }
-    if r.data_update() {
-        parts.push("data update");
-    }
-    if r.integrity() {
-        parts.push("integrity");
-    }
-    if r.general_interrogation() {
-        parts.push("general interrogation");
-    }
+    let parts = reasons(r);
     if parts.is_empty() { String::from("no reason given") } else { parts.join(", ") }
 }
 
@@ -2037,7 +2669,7 @@ fn describe_trg_ops(t: Option<TrgOps>) -> String {
     if parts.is_empty() { String::from("no triggers") } else { format!("triggers: {}", parts.join(", ")) }
 }
 
-fn mms_control(host: &str, reference: &str, literal: &str, args: &[&str]) -> Result<(), String> {
+fn mms_control(host: &str, reference: &str, literal: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let value = parse_value(&o.value_type, literal)?;
     // The control model is engineered, not guessed: with `--scd` it comes out of the file,
@@ -2069,11 +2701,11 @@ fn mms_control(host: &str, reference: &str, literal: &str, args: &[&str]) -> Res
             println!("{reference} <- {} (command termination + for {})", show_value(&value), t.control_object());
             Ok(())
         }
-        Err(e) => Err(format!("{reference}: {e}")),
+        Err(e) => Err(format!("{reference}: {e}").into()),
     }
 }
 
-fn mms_rcb(host: &str, reference: &str, args: &[&str]) -> Result<(), String> {
+fn mms_rcb(host: &str, reference: &str, args: &[&str]) -> Result<(), CliError> {
     let o = mms_options(args)?;
     let fc = if reference.contains("$BR$") || o.buffered { Fc::BR } else { Fc::RP };
     let mut c = mms_connect(host, &o)?;
@@ -2120,19 +2752,19 @@ fn describe_opt_flds(o: OptFlds) -> String {
 }
 
 /// Turn a command-line literal into the `Data` value the `--type` names.
-fn parse_value(kind: &str, literal: &str) -> Result<IedValue, String> {
+fn parse_value(kind: &str, literal: &str) -> Result<IedValue, Usage> {
     Ok(match kind {
         "bool" => IedValue::Boolean(match literal {
             "1" | "true" | "on" => true,
             "0" | "false" | "off" => false,
-            other => return Err(format!("`{other}` is not a boolean; use true/false")),
+            other => return Err(Usage(format!("`{other}` is not a boolean; use true/false"))),
         }),
         "int" => IedValue::Integer(literal.parse().map_err(|_| format!("`{literal}` is not an integer"))?),
         "uint" => IedValue::Unsigned(literal.parse().map_err(|_| format!("`{literal}` is not an unsigned integer"))?),
         "float" => IedValue::Float32(literal.parse().map_err(|_| format!("`{literal}` is not a number"))?),
         "string" => IedValue::VisibleString(literal.to_string()),
         "analogue" => IedValue::analogue(literal.parse().map_err(|_| format!("`{literal}` is not a number"))?),
-        other => return Err(format!("unknown --type `{other}`; use bool, int, uint, float, analogue or string")),
+        other => return Err(Usage(format!("unknown --type `{other}`; use bool, int, uint, float, analogue or string"))),
     })
 }
 
@@ -2182,36 +2814,53 @@ fn edition_name(edition: Edition) -> &'static str {
     }
 }
 
-fn scl_validate(file: &str, args: &[&str]) -> Result<(), String> {
-    let mut freq = 50u32;
-    let mut edition = Edition::Ed2_1;
-    let mut warnings_are_errors = false;
+/// Nominal frequency, edition and `--strict`.
+fn validate_options(args: &[&str]) -> Result<(u32, Edition, bool), Usage> {
+    let (mut freq, mut edition, mut strict) = (50, Edition::Ed2_1, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().copied().ok_or_else(|| format!("{arg} needs a value"));
         match *arg {
-            "--freq" => freq = value()?.parse().map_err(|_| "--freq needs a number".to_string())?,
+            "--freq" => freq = positive("--freq", value()?)?,
             "--edition" => edition = parse_edition(value()?)?,
-            "--strict" => warnings_are_errors = true,
-            other => return Err(format!("unknown option `{other}`")),
+            "--strict" => strict = true,
+            other => return Err(Usage(format!("unknown option `{other}`"))),
         }
     }
-    let xml = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    let report = scl::validate(&xml, freq, edition).map_err(|e| e.to_string())?;
-    println!("{file}: SCL {}, {} IED(s)", report.scl_version, report.ieds.len());
-    for f in &report.findings {
-        println!("  {f}");
-    }
-    let (errors, warnings) = (report.errors().count(), report.warnings().count());
-    if errors == 0 && warnings == 0 {
-        println!("  no problems found");
-        return Ok(());
-    }
-    println!("  {errors} error(s), {warnings} warning(s)");
-    if errors > 0 || (warnings_are_errors && warnings > 0) { Err(format!("{} problem(s)", errors + warnings)) } else { Ok(()) }
+    Ok((freq, edition, strict))
 }
 
-fn scl_show(file: &str, ied: Option<&str>) -> Result<(), String> {
+fn scl_validate(file: &str, args: &[&str], json: bool) -> Result<(), CliError> {
+    let (freq, edition, warnings_are_errors) = validate_options(args)?;
+    let xml = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let report = scl::validate(&xml, freq, edition).map_err(|e| e.to_string())?;
+    let (errors, warnings) = (report.errors().count(), report.warnings().count());
+    if json {
+        for f in &report.findings {
+            let severity = match f.severity {
+                scl::Severity::Error => "error",
+                scl::Severity::Warning => "warning",
+            };
+            let line = json::Object::line("finding").str("severity", severity).str("code", &format!("{:?}", f.code));
+            println!("{}", line.str("at", &f.at).str("message", &f.message).end());
+        }
+        let line = json::Object::line("summary").str("file", file).str("scl_version", &report.scl_version);
+        println!("{}", line.int("ieds", report.ieds.len()).int("errors", errors).int("warnings", warnings).end());
+    } else {
+        println!("{file}: SCL {}, {} IED(s)", report.scl_version, report.ieds.len());
+        for f in &report.findings {
+            println!("  {f}");
+        }
+        if errors + warnings == 0 {
+            println!("  no problems found");
+        } else {
+            println!("  {errors} error(s), {warnings} warning(s)");
+        }
+    }
+    if errors > 0 || (warnings_are_errors && warnings > 0) { Err(format!("{} problem(s)", errors + warnings).into()) } else { Ok(()) }
+}
+
+fn scl_show(file: &str, ied: Option<&str>) -> Result<(), CliError> {
     let xml = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let model = IedModel::from_scl_with(&xml, ied, LoadOptions::default()).map_err(|e| e.to_string())?;
     println!(
@@ -2297,10 +2946,12 @@ struct MuOptions {
     freq: f64,
     gm: Option<[u8; 8]>,
     refr_tm: bool,
+    /// `None`: whatever suits the target.
+    synch: Option<SmpSynch>,
 }
 
 impl MuOptions {
-    fn parse(args: &[&str]) -> Result<MuOptions, String> {
+    fn parse(args: &[&str]) -> Result<MuOptions, Usage> {
         let mut o = MuOptions {
             profile: SvProfile::LE_80_50HZ,
             frames: 1000,
@@ -2310,6 +2961,7 @@ impl MuOptions {
             freq: 0.0,
             gm: None,
             refr_tm: false,
+            synch: None,
         };
         let mut freq = None;
         let mut it = args.iter();
@@ -2324,7 +2976,7 @@ impl MuOptions {
                         "le256-60" => SvProfile::LE_256_60HZ,
                         "f4800s2" => SvProfile::F4800S2I4U4,
                         "f14400s6" => SvProfile::F14400S6I4U4,
-                        other => return Err(format!("unknown profile `{other}`")),
+                        other => return Err(Usage(format!("unknown profile `{other}`"))),
                     }
                 }
                 "--frames" => o.frames = value()?.parse().map_err(|_| "--frames needs a number".to_string())?,
@@ -2334,7 +2986,15 @@ impl MuOptions {
                 "--freq" => freq = Some(value()?.parse().map_err(|_| "--freq needs a number".to_string())?),
                 "--refr-tm" => o.refr_tm = true,
                 "--gm" => o.gm = Some(parse_hex8(value()?)?),
-                other => return Err(format!("unknown option `{other}`")),
+                "--synch" => {
+                    o.synch = Some(match value()? {
+                        "none" => SmpSynch::None,
+                        "local" => SmpSynch::Local,
+                        "global" => SmpSynch::Global,
+                        other => return Err(Usage(format!("--synch is none, local or global, not `{other}`"))),
+                    });
+                }
+                other => return Err(Usage(format!("unknown option `{other}`"))),
             }
         }
         // 9-2LE counts 80 or 256 samples per *nominal cycle*, so its sample rate implies
@@ -2360,17 +3020,13 @@ fn parse_hex8(hex: &str) -> Result<[u8; 8], String> {
     Ok(id)
 }
 
-fn scl_subs(file: &str, ied: &str, args: &[&str]) -> Result<(), String> {
-    let mut freq = 50u32;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match *arg {
-            "--freq" => {
-                freq = it.next().copied().ok_or("--freq needs a value")?.parse().map_err(|_| "--freq needs a number".to_string())?;
-            }
-            other => return Err(format!("unknown option `{other}`")),
-        }
-    }
+fn scl_subs(file: &str, ied: &str, args: &[&str]) -> Result<(), CliError> {
+    let freq = match args {
+        [] => 50,
+        ["--freq"] => return Err(Usage::from("--freq needs a value").into()),
+        ["--freq", value] => positive("--freq", value).map_err(Usage)?,
+        [.., other] => return Err(Usage(format!("unknown option `{other}`")).into()),
+    };
     let xml = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let subs = scl::subscriptions(&xml, ied, freq).map_err(|e| e.to_string())?;
     println!("{ied} subscribes to {} GOOSE and {} sampled-value stream(s)", subs.goose.len(), subs.sv.len());
@@ -2414,7 +3070,7 @@ fn scl_subs(file: &str, ied: &str, args: &[&str]) -> Result<(), String> {
         for d in &subs.unresolved {
             println!("  unresolved: {d}");
         }
-        Err(format!("{} unresolved binding(s)", subs.unresolved.len()))
+        Err(format!("{} unresolved binding(s)", subs.unresolved.len()).into())
     }
 }
 
@@ -2462,7 +3118,22 @@ fn wait_until(due: Instant) {
     }
 }
 
-fn mu_cmd(args: &[&str]) -> Result<(), String> {
+/// The next whole second that leaves time to get ready, on both clocks: nanoseconds since 1970
+/// and the monotonic instant it falls on.
+fn next_second() -> (u64, Instant) {
+    const SECOND: u64 = 1_000_000_000;
+    let (wall, now) = (unix_nanos(), iec61850_kit::common::monotonic_now());
+    let first = (wall + 5_000_000).div_ceil(SECOND) * SECOND;
+    (first, now.plus_nanos(first - wall))
+}
+
+/// When sample `index` is taken, in nanoseconds after sample 0.
+fn sample_nanos(index: u64, samples_per_second: u32) -> u64 {
+    let rate = u64::from(samples_per_second.max(1));
+    index / rate * 1_000_000_000 + index % rate * 1_000_000_000 / rate
+}
+
+fn mu_cmd(args: &[&str]) -> Result<(), CliError> {
     let (target, options) = match args.split_first() {
         Some((first, rest)) if !first.starts_with('-') => (Some(*first), rest),
         _ => (None, args),
@@ -2473,15 +3144,16 @@ fn mu_cmd(args: &[&str]) -> Result<(), String> {
     let mut it = options.iter();
     while let Some(arg) = it.next() {
         match *arg {
-            "--iface" => iface = Some(*it.next().ok_or("--iface needs a value")?),
+            "--iface" => iface = Some(*it.next().ok_or(Usage::from("--iface needs a value"))?),
             "--launch-time" => launch = true,
             other => rest.push(other),
         }
     }
     match (target, iface) {
-        (Some(file), None) => merging_unit(MuTarget::File(file_arg(file)?), &rest),
-        (None, Some(iface)) => merging_unit(MuTarget::Live(iface, launch), &rest),
-        _ => Err(String::from("usage: ied mu (<OUT.pcap> | --iface <IF> [--launch-time]) [OPTIONS]")),
+        (Some(file), None) => merging_unit(MuTarget::File(file_arg(file)?), &MuOptions::parse(&rest)?),
+        (None, Some(iface)) => merging_unit(MuTarget::Live(iface, launch), &MuOptions::parse(&rest)?),
+        (None, None) => Err(Usage::from("a capture file to write or --iface is needed").into()),
+        (Some(_), Some(_)) => Err(Usage::from("either a capture file or --iface, not both").into()),
     }
 }
 
@@ -2490,8 +3162,7 @@ enum MuTarget<'a> {
     Live(&'a str, bool),
 }
 
-fn merging_unit(target: MuTarget<'_>, args: &[&str]) -> Result<(), String> {
-    let opt = MuOptions::parse(args)?;
+fn merging_unit(target: MuTarget<'_>, opt: &MuOptions) -> Result<(), CliError> {
     let (link, src) = match target {
         MuTarget::Live(iface, launch) => {
             let link = iec61850_kit::net::Link::open(iface, &iec61850_kit::net::LinkOptions::sv().launch_time(launch)).map_err(|e| format!("{iface}: {e}"))?;
@@ -2512,32 +3183,37 @@ fn merging_unit(target: MuTarget<'_>, args: &[&str]) -> Result<(), String> {
     };
     let mut publisher = Publisher::new(PublisherConfig::new(header, opt.sv_id.clone(), opt.profile).with_time_fields(opt.refr_tm, opt.gm.is_some()))
         .map_err(|e| e.to_string())?;
-    publisher.set_smp_synch(SmpSynch::Global).map_err(|e| e.to_string())?;
+    // Nothing here knows whether this machine's clock follows a grandmaster, and a subscriber
+    // aligns streams that claim it does.
+    let synch = opt.synch.unwrap_or(if link.is_some() { SmpSynch::None } else { SmpSynch::Global });
+    publisher.set_smp_synch(synch).map_err(|e| e.to_string())?;
+    let time_quality = if synch == SmpSynch::Global { TimeQuality::SYNCHRONIZED } else { TimeQuality::UNSYNCHRONIZED };
     if let Some(id) = opt.gm {
         publisher.set_gm_identity(id);
     }
 
-    let interval = opt.profile.frame_interval_nanos();
     let per_frame = publisher.asdus_per_frame();
-    let mut nanos = 1_700_000_000u64 * 1_000_000_000;
+    // `smpCnt` 0 is the sample at the top of a second, so that is where a live stream begins.
+    let (first, start) = if link.is_some() { next_second() } else { (1_700_000_000 * 1_000_000_000, Instant::ZERO) };
     let mut sink = match (target, link) {
         (MuTarget::File(file), _) => MuSink::File { out: Writer::create(file).map_err(|e| format!("{file}: {e}"))?, path: file.to_string() },
-        (MuTarget::Live(..), Some((link, launch))) => {
-            MuSink::Live { link: Box::new(link), launch, start: iec61850_kit::common::monotonic_now().plus_millis(5), first: nanos }
-        }
-        (MuTarget::Live(..), None) => return Err(String::from("no link")),
+        (MuTarget::Live(..), Some((link, launch))) => MuSink::Live { link: Box::new(link), launch, start, first },
+        (MuTarget::Live(..), None) => return Err("no link".into()),
     };
-    let mut sample_index = 0u32;
 
-    for _ in 0..opt.frames {
+    for n in 0..opt.frames {
+        // Both from the frame's number: an interval that is not a whole number of nanoseconds
+        // would otherwise drift against the counter.
+        let sample_index = u64::from(n) * per_frame as u64;
+        let nanos = first + sample_nanos(sample_index, opt.profile.samples_per_second);
         // A three-phase sinusoid at nominal frequency, 120 degrees apart, with the currents
         // a tenth of the voltages — enough to look like a merging unit to a dissector and
         // to exercise the whole encode path.
         let blocks: Vec<[u8; 64]> = (0..per_frame)
             .map(|k| {
-                let i = sample_index + k as u32;
+                let i = sample_index + k as u64;
                 let phase = |offset: f64| {
-                    let turn = f64::from(i) / f64::from(opt.profile.samples_per_second) * opt.freq * core::f64::consts::TAU;
+                    let turn = i as f64 / f64::from(opt.profile.samples_per_second) * opt.freq * core::f64::consts::TAU;
                     (f64::from(opt.amplitude) * (turn + offset).sin()) as i32
                 };
                 let (a, b, c) = (phase(0.0), phase(-2.0944), phase(2.0944));
@@ -2552,14 +3228,12 @@ fn merging_unit(target: MuTarget<'_>, args: &[&str]) -> Result<(), String> {
             .collect();
         let refs: Vec<&[u8]> = blocks.iter().map(<[u8; 64]>::as_slice).collect();
         if opt.refr_tm {
-            publisher.set_refr_tm(UtcTime::from_unix_nanos(nanos, TimeQuality::SYNCHRONIZED));
+            publisher.set_refr_tm(UtcTime::from_unix_nanos(nanos, time_quality));
         }
         publisher.publish(Instant(nanos), &refs).map_err(|e| e.to_string())?;
         if let Some(frame) = publisher.poll_transmit() {
             sink.emit(nanos, frame)?;
         }
-        sample_index += per_frame as u32;
-        nanos += interval;
     }
     let destination = match sink {
         MuSink::File { out, path } => {
@@ -2585,4 +3259,28 @@ fn merging_unit(target: MuTarget<'_>, args: &[&str]) -> Result<(), String> {
         opt.freq
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_stream_begins_on_the_second_and_does_not_drift() {
+        let (first, _) = next_second();
+        assert_eq!(first % 1_000_000_000, 0);
+        assert!(first > unix_nanos());
+        assert_eq!(sample_nanos(4800 * 3600, 4800), 3600 * 1_000_000_000);
+        assert_eq!(sample_nanos(1, 4800), 208_333);
+    }
+
+    #[test]
+    fn every_command_line_in_the_usage_is_one_the_checks_understand() {
+        for command in JSON_COMMANDS {
+            assert!(!usage_lines(command).is_empty(), "{command}");
+        }
+        assert_eq!(usage_lines("mms read"), ["mms read <HOST[:PORT]> <REF>"]);
+        assert!(check_positionals("mms read", &["mms", "read", "h", "r"]).is_ok());
+        assert!(matches!(check_positionals("mms read", &["mms", "read"]), Err(Usage(e)) if e == "missing <HOST[:PORT]>"));
+    }
 }

@@ -1,7 +1,10 @@
 +++
-title = "Getting started"
-description = "Install iec61850-kit, decode a GOOSE frame, subscribe to a stream, publish sampled values, and talk MMS as a client or a server — with the feature flags that keep the build small."
+title = "Getting started with IEC 61850 in Rust"
+description = "Install iec61850-kit, decode GOOSE, subscribe to a stream, publish Sampled Values, and connect to or serve an IED over MMS."
 weight = 10
+
+[extra]
+nav_title = "Getting started"
 +++
 
 ## Install
@@ -19,12 +22,13 @@ Use Rust 1.90 or later. Import the library as `iec61850_kit`.
 | `sv` *(default)* | Sampled Values codec, publisher and subscriber |
 | `mms` *(default)* | The OSI stack (TPKT, COTP, session, presentation, ACSE), the MMS PDUs, and the association state machine over all six |
 | `client` *(default)* | Blocking MMS over TCP or an application-owned stream, plus the transport-independent FSCH tariff reader. Enables `std` and `mms` |
-| `server` *(default)* | The blocking MMS server: an SCL file is the namespace, with a report engine, the four control models, setting groups, a sandboxed file store and logs. Implies `std`, `mms` and `scl` |
+| `server` *(default)* | The blocking MMS server: an SCL file is the namespace, with a report engine, the four control models, setting groups, a sandboxed file store and logs. Implies `std`, `mms` and `scl`; pulls in `socket2` |
 | `scl` *(default)* | Load an IED model from ICD/CID/SCD files. Pulls in `roxmltree` |
+| `routable` | GOOSE and Sampled Values over UDP with an HMAC (R-GOOSE, R-SV). Pulls in `hmac` and `sha2` |
 | `pcap` *(default)* | Read and write classic pcap capture files |
 | `log-redb` | A durable server log in a redb file. Pulls in `redb` |
 | `net` | GOOSE and SV on a live interface (Linux AF_PACKET, macOS/FreeBSD BPF) through [`rawether`](https://crates.io/crates/rawether) |
-| `cli` | The `ied` command line. Implies every other feature |
+| `cli` | The `ied` command line. Implies every other feature except `routable` |
 
 Disable default features for a `no_std` build. The protocol cores require an allocator.
 
@@ -34,8 +38,8 @@ brew install hupe1980/tap/ied                                  # the command lin
 cargo install iec61850-kit --features cli                       # …or from source
 ```
 
-The crate has **no mandatory dependencies**. The optional ones come with a feature each:
-`roxmltree` (`scl`), `redb` (`log-redb`) and `rawether` (`net`). The blocking client and server require no async runtime.
+The crate has **no mandatory dependencies**. Each optional one belongs to a feature in
+the table. The blocking client and server require no async runtime.
 
 ## Decode a frame
 
@@ -247,6 +251,7 @@ repository and `cargo run --example <name>`.
 | Example | What it shows |
 |---|---|
 | `goose_roundtrip` | A publisher driving a subscriber under virtual time: the T1…T0 curve, a state change, the events |
+| `routable_goose` | GOOSE over UDP with an HMAC; run it with `--features routable` |
 | `sv_merging_unit` | IEC 61869-9 at 2400 frames/s, decoded back; writes a pcap if given a path |
 | `mms_loopback` | The association state machine driving both roles of a real association over a loopback socket |
 | `server_from_scl` | A real server built from an SCL file and a real client against it, in one process: browse, report, control |

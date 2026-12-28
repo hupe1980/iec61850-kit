@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Guide to iec61850-kit: publish and subscribe to GOOSE and Sampled Values, run an MMS client or server on the station bus, load an IED model from SCL, and drive it all from the ied command line."
+description = "Guides for iec61850-kit: GOOSE and Sampled Values, an IEC 61850 MMS client and server, SCL files, and the ied command line."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

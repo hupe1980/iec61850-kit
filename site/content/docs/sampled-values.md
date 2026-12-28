@@ -1,6 +1,6 @@
 +++
-title = "Sampled Values"
-description = "Build an IEC 61850 merging unit in Rust or consume one: the 9-2LE and IEC 61869-9 profiles, decoding any engineered data set, template patching, detecting lost samples."
+title = "IEC 61850 Sampled Values in Rust"
+description = "Build or read an IEC 61850 merging unit in Rust: 9-2LE and IEC 61869-9 profiles, any engineered data set, and detection of lost samples."
 weight = 40
 
 [extra]
@@ -124,6 +124,21 @@ a merging unit filling a block. Decoding reads straight out of the frame and all
 nothing. The types are the ones IEC 61850-9-2 writes inside an ASDU — `Quality` is the
 four-octet word, not the thirteen-bit MMS string.
 
+### The quality word is numbered from the other end
+
+An MMS bit string counts its bits from the most significant one; the sampled-value word counts
+them from the least significant. The same quality is therefore a mirror image:
+
+| Quality | In MMS and GOOSE | In a sampled value |
+|---|---|---|
+| validity `invalid` | `0100000000000` | `0x00000002` |
+| validity `questionable` | `1100000000000` | `0x00000003` |
+| `test` | `0000000000010` | `0x00000800` |
+| `derived` (9-2LE) | — | `0x00002000` |
+
+`SampleLayout` and `PhsMeas1` do this for you; `Quality::to_sv_word` and
+`Quality::from_sv_word` are for code that reads the octets itself.
+
 ### The 9-2LE sample layout
 
 The 9-2LE guideline fixes one data set, `PhsMeas1`: four currents and four voltages, each a
@@ -181,13 +196,15 @@ while let Some(event) = sub.poll_event() {
         SubscriberEvent::SyncChanged { to, .. } => log::warn!("smpSynch now {to:?}"),
         SubscriberEvent::GrandmasterChanged { .. } => log::warn!("PTP grandmaster changed"),
         SubscriberEvent::Stale { .. } => mark_stream_dead(),
+        SubscriberEvent::SampleRateMismatch { configured, .. } => log::error!("not {configured} samples/s"),
         other => log::info!("{other:?}"),
     }
 }
 ```
 
-`samples_per_second` is the value `smpCnt` wraps at, and gap detection is modulo it; set wrong,
-every wrap is a spurious gap. `IedModel::sv_stream_config` reads it from the
+`samples_per_second` is the value `smpCnt` wraps at, and gap detection is modulo it; set too
+low, the counter passes it and `SampleRateMismatch` says so; set too high, every wrap is a
+spurious gap. `IedModel::sv_stream_config` reads it from the
 `SampledValueControl` (see [SCL](@/docs/scl.md)), and `ied sv monitor` infers it from the
 capture.
 
@@ -198,7 +215,8 @@ to GOOSE, and so does the API: `StreamConfig::with_simulation(SimulationMode::Pr
 follows the real stream until a test set speaks and ignores it afterwards, with
 `SimulationTakeover` marking the switch and `reset_simulation` ending the test. The default,
 `Off`, drops simulated frames and reports `IgnoredSimulation` once rather than once per
-frame.
+frame. A simulated stream takes over only once its `confRev` and sample length have passed the
+checks the real one has to pass.
 
 One difference from GOOSE: a sampled-value APDU has no `simulation` field inside it, so the
 header's S bit is the only signal and there is nothing to cross-check it against.
@@ -211,16 +229,25 @@ header's S bit is the only signal and there is nothing to cross-check it against
 - **`Stale`** / **`Resumed`** — no frame for `stale_after_ms` (default 10 ms, set with
   `with_stale_after_ms`). Staleness is detected when the next frame arrives as well as on a
   timer tick, so it is reported before the new samples are.
+- **`SampleRateMismatch`** — `smpCnt` reached the configured samples per second. The samples are
+  delivered; the configuration is wrong.
 - **`SampleLengthMismatch`** — the ASDU is not the length the configured layout describes; the
   ASDU is dropped rather than decoded.
 
-`ConfRevMismatch`, `IgnoredSimulation` and `SampleLengthMismatch` are edge-triggered:
-reported on the transition, counted on every ASDU.
+`ConfRevMismatch`, `IgnoredSimulation`, `SampleRateMismatch` and `SampleLengthMismatch` are
+edge-triggered: reported on the transition, counted on every ASDU.
+
+### Duplicates and late samples
+
+A sample reaches your closure once and in order. An ASDU that repeats the last `smpCnt`, or that
+is up to 4 ms older than the newest one, is dropped and counted — in `duplicates` or
+`out_of_order` — instead of being taken for a gap of almost a whole second. Neither keeps a
+stream from going stale: a merging unit whose counter stands still is a dead one.
 
 ### Counters
 
 `sub.state(i)` gives one stream's counters: frames, ASDUs, gaps, samples lost, `confRev`
-drops, layout mismatches, and whether it is currently stale. A frame counts as **one** frame
+drops, layout mismatches, duplicates, late and rate-mismatched ASDUs, and whether it is currently stale. A frame counts as **one** frame
 however many ASDUs it carries.
 
 ## Verified against a vendor capture
@@ -244,6 +271,16 @@ let mut mu = Publisher::new(cfg)?;
 
 // The same file, from the subscribing side — rate, confRev and the channel layout:
 let stream = model.sv_stream_config("MU1LD0/LLN0.msvcb01", 50)?;
+```
+
+`SmvOpts` decides which optional fields the stream carries. `dataSet` and `sampleRate` are
+applied. `refreshTime` and `synchSourceId` ask for `refrTm` and `gmIdentity`, which only your
+clock knows, so they are left to you and `scl::validate` warns about them:
+
+```rust
+let (_, _, cb) = model.smv_control("MU1LD0/LLN0.msvcb01")?;
+let cfg = cfg.with_time_fields(cb.opts.refresh_time, cb.opts.synch_source_id);
+// …and set_refr_tm / set_gm_identity before each publish.
 ```
 
 The frequency is a parameter because SCL does not record it, and `smpRate` counts samples

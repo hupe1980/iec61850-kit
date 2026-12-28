@@ -279,6 +279,9 @@ pub struct DataAttribute {
     /// scalar, which is nearly everything; `Some(n)` makes this an MMS `array [1]` of `n`
     /// elements and every reference below it needs an index to reach a value.
     pub count: Option<u32>,
+    /// `dchg`, `qchg` and `dupd`: which triggers this attribute raises. A sub-attribute has
+    /// those of the `DA` it is in; the schema gives a `BDA` none of its own.
+    pub trg_ops: TrgOps,
 }
 
 /// A data object (DO, SDO).
@@ -298,6 +301,31 @@ pub struct DataObject {
     /// **array** of sub data objects ✅ (`tSDOCount`). `None` for the ordinary case, and
     /// always `None` for a top-level `DO`, which the schema gives no `count`.
     pub count: Option<u32>,
+}
+
+/// More leaves than this cannot be in one process-bus frame, whatever their type.
+const MAX_MEMBER_LEAVES: usize = 65_535;
+
+/// The leaves of `a` under `name`: every element when it is an array and `whole`, else one.
+fn attribute_leaves<'a>(a: &'a DataAttribute, name: String, whole: bool, out: &mut Vec<(String, &'a BType)>) -> Option<()> {
+    if let Some(n) = a.count.filter(|_| whole) {
+        return (0..n).try_for_each(|i| attribute_leaves(a, alloc::format!("{name}({i})"), false, out));
+    }
+    if a.btype != BType::Struct {
+        out.push((name, &a.btype));
+        return (out.len() <= MAX_MEMBER_LEAVES).then_some(());
+    }
+    a.children.iter().try_for_each(|c| attribute_leaves(c, alloc::format!("{name}.{}", c.name), true, out))
+}
+
+/// The leaves of `o` under one functional constraint, attributes before sub data objects — the
+/// order the MMS structure has.
+fn object_leaves<'a>(o: &'a DataObject, fc: Fc, name: &str, whole: bool, out: &mut Vec<(String, &'a BType)>) -> Option<()> {
+    if let Some(n) = o.count.filter(|_| whole) {
+        return (0..n).try_for_each(|i| object_leaves(o, fc, &alloc::format!("{name}({i})"), false, out));
+    }
+    o.attributes.iter().filter(|a| a.fc == fc).try_for_each(|a| attribute_leaves(a, alloc::format!("{name}.{}", a.name), true, out))?;
+    o.sub_objects.iter().try_for_each(|s| object_leaves(s, fc, &alloc::format!("{name}.{}", s.name), true, out))
 }
 
 /// One member of a data set (SCL `FCDA`).
@@ -462,6 +490,23 @@ pub struct SmvAddress {
     pub vlan_priority: u8,
 }
 
+/// Which optional fields a sampled-value stream was engineered to carry (SCL `SmvOpts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmvOpts {
+    /// `refreshTime`: `refrTm` in every ASDU.
+    pub refresh_time: bool,
+    /// `sampleRate`: `smpRate` in every ASDU.
+    pub sample_rate: bool,
+    /// `dataSet`: the data-set reference in every ASDU.
+    pub data_set: bool,
+    /// `security`: the frame's security field.
+    pub security: bool,
+    /// `timestamp`.
+    pub timestamp: bool,
+    /// `synchSourceId`: `gmIdentity` in every ASDU.
+    pub synch_source_id: bool,
+}
+
 /// A sampled-value control block (SCL `SampledValueControl`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmvControl {
@@ -481,6 +526,8 @@ pub struct SmvControl {
     pub smp_mod: String,
     /// `multicast`.
     pub multicast: bool,
+    /// `SmvOpts`.
+    pub opts: SmvOpts,
     /// Address.
     pub address: Option<SmvAddress>,
 }
@@ -740,6 +787,9 @@ pub enum DiagnosticCode {
     /// each element into its own set of values — so the file would otherwise decide how much
     /// memory the process takes.
     ArrayTooLarge,
+    /// An attribute holds text its schema type does not allow — `buffered="yes"`,
+    /// `bufTime="50ms"`; the schema's default is used instead.
+    BadValue,
 }
 
 /// Something the SCL loader found wrong but could work around.
@@ -1160,8 +1210,32 @@ impl IedModel {
         Some(attr)
     }
 
-    /// Octets of one sampled-value sample block for `data_set`, or `None` when a member
-    /// does not resolve to a fixed-width leaf attribute.
+    /// The leaf attributes a data-set member stands for, in the order they are encoded, each with
+    /// its name: one for a member that names a leaf, and every attribute of the functional
+    /// constraint for one that names a data object — `doName="Amp" fc="MX"` is `instMag.i`
+    /// and `q`. `None` when the member resolves to nothing or to more than fits a frame.
+    pub fn fcda_leaves<'a>(&'a self, ld_name: &str, fcda: &Fcda) -> Option<Vec<(String, &'a BType)>> {
+        let name = fcda.signal();
+        // `ix`, or an index in the last name, selects one element of an array.
+        let whole = fcda.ix.is_none() && !name.ends_with(')');
+        let mut out = Vec::new();
+        if fcda.da_name.is_some() {
+            attribute_leaves(self.fcda_attribute(ld_name, fcda)?, name, whole, &mut out)?;
+        } else {
+            let ld = self.logical_device_by_inst(&fcda.ld_inst).or_else(|| self.logical_device(ld_name))?;
+            let ln_name = fcda.ln_name();
+            let ln = ld.logical_nodes.iter().find(|ln| ln.name == ln_name)?;
+            let mut path = fcda.do_name.split('.').map(named);
+            let first = path.next()?;
+            let top = ln.data_objects.iter().find(|d| d.name == first)?;
+            let object = path.try_fold(top, |o, part| o.sub_objects.iter().find(|s| s.name == part))?;
+            object_leaves(object, fcda.fc, &name, whole, &mut out)?;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Octets of one sampled-value sample block for `data_set`, or `None` when a member has no
+    /// fixed width.
     ///
     /// The 9-2LE `PhsMeas1` data set — four currents and four voltages, each `instMag.i`
     /// plus `q` — comes out as 64, which is what the guideline fixes it at; the sum is
@@ -1170,13 +1244,16 @@ impl IedModel {
     pub fn sv_sample_len(&self, ld_name: &str, data_set: &DataSet) -> Option<usize> {
         let mut total = 0usize;
         for m in &data_set.members {
-            total = total.checked_add(self.fcda_attribute(ld_name, m)?.btype.sv_width()?)?;
+            for (_, btype) in self.fcda_leaves(ld_name, m)? {
+                total = total.checked_add(btype.sv_width()?)?;
+            }
         }
         (total > 0).then_some(total)
     }
 
-    /// The layout of one sampled-value sample block for `data_set`, or `None` when a member
-    /// does not resolve to a fixed-width leaf attribute.
+    /// The layout of one sampled-value sample block for `data_set`, or `None` when a member has
+    /// no fixed width. A member that names a data object gives one channel for each attribute
+    /// it holds.
     ///
     /// This is what makes an arbitrary engineered data set decodable. IEC 61850-9-2 writes
     /// the members back to back with nothing on the wire to separate them, so a subscriber
@@ -1187,7 +1264,9 @@ impl IedModel {
     pub fn sv_sample_layout(&self, ld_name: &str, data_set: &DataSet) -> Option<crate::proto::sv::SampleLayout> {
         let mut channels = Vec::with_capacity(data_set.members.len());
         for m in &data_set.members {
-            channels.push((m.signal(), self.fcda_attribute(ld_name, m)?.btype.sv_channel()?));
+            for (name, btype) in self.fcda_leaves(ld_name, m)? {
+                channels.push((name, btype.sv_channel()?));
+            }
         }
         let layout = crate::proto::sv::SampleLayout::new(channels);
         (!layout.is_empty()).then_some(layout)
@@ -1199,6 +1278,14 @@ impl IedModel {
     /// when `smpMod` counts samples per period. The sample-block length comes from the
     /// control block's data set; a data set whose members are not fixed-width leaves is an
     /// error rather than a guess.
+    ///
+    /// `SmvOpts` `dataSet` and `sampleRate` are applied. `refreshTime` and `synchSourceId` ask
+    /// for `refrTm` and `gmIdentity`, which only the application's clock knows: turn them on with
+    /// [`with_time_fields`](crate::proto::sv::PublisherConfig::with_time_fields) from
+    /// [`SmvControl::opts`] and supply the values with
+    /// [`set_refr_tm`](crate::proto::sv::Publisher::set_refr_tm) and
+    /// [`set_gm_identity`](crate::proto::sv::Publisher::set_gm_identity). A field sent without
+    /// one would claim a sample was taken in 1970.
     #[cfg(feature = "sv")]
     pub fn sv_publisher_config(&self, reference: &str, src: MacAddr, nominal_hz: u32) -> Result<crate::proto::sv::PublisherConfig> {
         use crate::proto::ethernet::{ETHERTYPE_SV, FrameHeader, VlanTag};
@@ -1215,9 +1302,9 @@ impl IedModel {
         let profile = SvProfile {
             samples_per_second,
             asdus_per_frame,
-            // 9-2LE omits both; anything else states what it means.
+            // 9-2LE omits both; anything else states what it means, asked to or not.
             smp_mod: smp_mod.filter(|m| !matches!(m, SmpMod::SamplesPerPeriod)),
-            smp_rate: u16::try_from(cb.smp_rate).ok().filter(|_| !matches!(smp_mod, None | Some(SmpMod::SamplesPerPeriod))),
+            smp_rate: u16::try_from(cb.smp_rate).ok().filter(|_| cb.opts.sample_rate || !matches!(smp_mod, None | Some(SmpMod::SamplesPerPeriod))),
             sample_len,
         };
         let header = FrameHeader {
@@ -1229,7 +1316,11 @@ impl IedModel {
             reserved1: 0,
             reserved2: 0,
         };
-        Ok(PublisherConfig::new(header, cb.smv_id.clone(), profile).with_conf_rev(cb.conf_rev))
+        let mut config = PublisherConfig::new(header, cb.smv_id.clone(), profile).with_conf_rev(cb.conf_rev);
+        if cb.opts.data_set {
+            config = config.with_dat_set(alloc::format!("{}/{}${dat_set}", ld.name, ln.name));
+        }
+        Ok(config)
     }
 
     /// Build a [`crate::proto::sv::StreamConfig`] for a sampled-value control block — what

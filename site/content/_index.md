@@ -1,6 +1,6 @@
 +++
-title = "iec61850-kit — IEC 61850 for Rust"
-description = "GOOSE and Sampled Values over Ethernet, an MMS client and server, and SCL model loading and editing. Rust protocol cores support no_std with alloc."
+title = "iec61850-kit — IEC 61850 library for Rust"
+description = "Open-source IEC 61850 in Rust: GOOSE, Sampled Values, R-GOOSE, an MMS client and server, SCL files and an IED simulator. MIT or Apache-2.0."
 template = "index.html"
 
 [extra]
@@ -17,20 +17,36 @@ client.release()?;
 """
 
 [[extra.faq]]
-q = "Which targets can run the protocol cores?"
-a = "GOOSE, Sampled Values and MMS build with `no_std` and an allocator. CI builds them for `thumbv7em-none-eabihf`. File and socket adapters require `std`."
+q = "What is iec61850-kit?"
+a = "An open-source Rust library and command-line tool for IEC 61850. It publishes and subscribes to GOOSE and Sampled Values, talks MMS as a client or a server, and loads, validates and edits SCL files."
 
 [[extra.faq]]
-q = "How is interoperability tested?"
-a = "CI checks vendor captures, Wireshark dissection, and exchanges with libiec61850, IEC61850bean and csp0924’s Rust crates. The library has no IEC conformance certificate."
+q = "Can I simulate an IED without hardware?"
+a = "Yes. `ied sim relay.icd` serves any ICD, CID or SCD file as an IED over MMS, and `ied mu` generates a merging unit's Sampled Values stream."
+
+[[extra.faq]]
+q = "Which other IEC 61850 stacks is it tested with?"
+a = "CI runs it against libiec61850, IEC61850bean, dscsystems go-iec61850, csp0924's Rust crates and cB-Sigma's Go stack, and checks its frames with Wireshark. It has no IEC conformance certificate."
+
+[[extra.faq]]
+q = "Does it support routable GOOSE and Sampled Values?"
+a = "Yes. The `routable` feature carries both over UDP (R-GOOSE and R-SV, IEC TR 61850-90-5), authenticated with HMAC-SHA256. Your application supplies the keys; GDOI and encryption are not implemented."
 
 [[extra.faq]]
 q = "Does it support IEC 61400-25 wind turbines?"
-a = "Yes. IEC 61400-25-4 maps the wind power plant model onto MMS, so the server serves a wind farm from its SCL file. The `wind_farm` example has three turbines and a plant controller, curtailed by a `WAPC` active-power setpoint."
+a = "Yes. IEC 61400-25-4 maps the wind power plant model onto MMS, so the server serves a wind farm from its SCL file. The `wind_farm` example curtails three turbines with an active-power setpoint."
 
 [[extra.faq]]
-q = "What security features are available?"
-a = "GOOSE subscribers check for replay. MMS supports ACSE passwords and application-managed TLS. Your TLS provider handles certificates and peer verification."
+q = "Is the traffic authenticated or encrypted?"
+a = "GOOSE and Sampled Values on Ethernet are not authenticated; subscribers check for replay. Routable messages carry an HMAC. MMS supports ACSE passwords and runs over the TLS connection your application provides."
+
+[[extra.faq]]
+q = "Does it run on a microcontroller?"
+a = "The protocol cores build with `no_std` and an allocator; CI builds them for `thumbv7em-none-eabihf`. Files, sockets and the blocking client and server need `std`."
+
+[[extra.faq]]
+q = "Can I use it in a commercial product?"
+a = "Yes. It is licensed under MIT or Apache-2.0, at your choice."
 +++
 
 <section class="band soft">

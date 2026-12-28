@@ -323,8 +323,7 @@ fn opening_a_large_file_does_not_allocate_it() {
         acsi.request(1, Instant::ZERO, &ConfirmedRequest::FileRead(frsm));
     });
 
-    // Generous ceilings — the point is the order of magnitude, not a golden number. Under
-    // the old behaviour `open_bytes` alone was the whole 4 MiB.
+    // Generous ceilings — the point is the order of magnitude, not a golden number.
     assert!(open_bytes < 64 * 1024, "an open must not allocate the file: {open_bytes} octets for a {RECORD}-octet record");
     assert!(read_bytes < (chunk as u64) * 8, "a read must cost a chunk ({chunk}), not a file: {read_bytes} octets");
 

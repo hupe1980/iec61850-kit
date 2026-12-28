@@ -15,6 +15,8 @@ use iec61850_kit::model::{GseAddress, SmvAddress};
 use iec61850_kit::proto::ethernet::MacAddr;
 use iec61850_kit::scl::{self, Document, Hitem};
 
+use crate::{CliError, Usage};
+
 /// Above this an input is refused before it is read; `--max-size` changes it.
 const DEFAULT_MAX_SIZE: u64 = 1 << 30;
 
@@ -40,8 +42,9 @@ struct Options<'a> {
     max_time: Option<&'a str>,
 }
 
-pub fn run(file: &str, args: &[&str]) -> Result<(), String> {
-    let (op, rest) = args.split_first().ok_or("scl edit needs an operation; see `ied --help`")?;
+/// The edit, its arguments and the options, checked before the file is opened.
+fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, Vec<&'a str>, Options<'a>), Usage> {
+    let (op, rest) = args.split_first().ok_or("missing <EDIT>")?;
     let mut o = Options::default();
     let mut positional = Vec::new();
     let mut it = rest.iter();
@@ -54,7 +57,7 @@ pub fn run(file: &str, args: &[&str]) -> Result<(), String> {
             "--check" => o.check = true,
             "--force" => o.force = true,
             "--max-size" => o.max_size = Some(value()?.parse().map_err(|_| "--max-size needs a number of bytes".to_string())?),
-            "--freq" => o.freq = Some(value()?.parse().map_err(|_| "--freq needs a number".to_string())?),
+            "--freq" => o.freq = Some(crate::positive("--freq", value()?)?),
             "--who" => o.who = Some(value()?),
             "--what" => o.what = Some(value()?),
             "--why" => o.why = Some(value()?),
@@ -66,25 +69,44 @@ pub fn run(file: &str, args: &[&str]) -> Result<(), String> {
             "--vlan-priority" => o.vlan_priority = Some(value()?),
             "--min-time" => o.min_time = Some(value()?),
             "--max-time" => o.max_time = Some(value()?),
-            other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
+            other if other.starts_with('-') => return Err(Usage(format!("unknown option `{other}`"))),
             other => positional.push(other),
         }
     }
     if o.in_place && o.out.is_some() {
         return Err("--in-place and -o are exclusive".into());
     }
+    let expected: &[&str] = match *op {
+        "rename-ied" => &["<OLD>", "<NEW>"],
+        "remove-ied" => &["<NAME>"],
+        "gse" | "smv" => &["<IED>", "<LD>", "<CB>"],
+        "ap-address" => &["<IED>", "<AP>", "<P-TYPE>", "<VALUE>"],
+        "history" => &[],
+        other => return Err(Usage(format!("unknown edit `{other}` (rename-ied, remove-ied, gse, smv, ap-address, history)"))),
+    };
+    if let Some(missing) = expected.get(positional.len()) {
+        return Err(Usage(format!("missing {missing}: scl edit <FILE> {op} {}", expected.join(" "))));
+    }
+    if let Some(extra) = positional.get(expected.len()) {
+        return Err(Usage(format!("unexpected argument `{extra}`: scl edit <FILE> {op} {}", expected.join(" "))));
+    }
+    Ok((op, positional, o))
+}
+
+pub fn run(file: &str, args: &[&str]) -> Result<(), CliError> {
+    let (op, positional, o) = parse(args)?;
 
     let max = o.max_size.unwrap_or(DEFAULT_MAX_SIZE);
     let size = fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
     if size > max {
-        return Err(format!("{file}: {size} bytes is above the {max}-byte limit (--max-size)"));
+        return Err(format!("{file}: {size} bytes is above the {max}-byte limit (--max-size)").into());
     }
     let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
     let mut doc = Document::from_bytes(bytes).map_err(|e| format!("{file}: {e}"))?;
     let before = doc.as_str().to_string();
 
     let what = apply(&mut doc, op, &positional, &o)?;
-    if *op != "history" && (o.who.is_some() || o.why.is_some()) {
+    if op != "history" && (o.who.is_some() || o.why.is_some()) {
         let item = hitem(&doc, &o, Some(o.what.unwrap_or(&what)))?;
         doc.add_history(&item).map_err(|e| e.to_string())?;
     }
@@ -94,28 +116,27 @@ pub fn run(file: &str, args: &[&str]) -> Result<(), String> {
     let (old, new) = (error_codes(&before, freq)?, error_codes(doc.as_str(), freq)?);
     let added: Vec<String> = new.iter().filter(|(code, n)| old.get(*code).copied().unwrap_or(0) < **n).map(|(code, n)| format!("{code} ({n})")).collect();
     if !added.is_empty() && !o.force {
-        return Err(format!("the edit adds validation errors: {}; nothing written (--force to write anyway)", added.join(", ")));
+        return Err(format!("the edit adds validation errors: {}; nothing written (--force to write anyway)", added.join(", ")).into());
     }
     if o.check && !new.is_empty() {
-        return Err(format!("the result has validation errors ({}); nothing written", new.keys().cloned().collect::<Vec<_>>().join(", ")));
+        return Err(format!("the result has validation errors ({}); nothing written", new.keys().cloned().collect::<Vec<_>>().join(", ")).into());
     }
 
     if o.dry_run {
-        print!("{}", unified_diff(&before, doc.as_str(), file));
+        crate::write_document(unified_diff(&before, doc.as_str(), file).as_bytes());
     } else if o.in_place {
         write_atomically(Path::new(file), doc.as_str())?;
     } else if let Some(out) = o.out {
         write_atomically(Path::new(out), doc.as_str())?;
     } else {
-        print!("{}", doc.as_str());
+        crate::write_document(doc.as_str().as_bytes());
     }
     eprintln!("{what}: {changes} change(s)");
     Ok(())
 }
 
-fn apply(doc: &mut Document, op: &str, p: &[&str], o: &Options<'_>) -> Result<String, String> {
-    let arity = |n: usize| if p.len() == n { Ok(()) } else { Err(format!("`scl edit {op}` takes {n} argument(s), got {}", p.len())) };
-    let e = |e: iec61850_kit::Error| e.to_string();
+fn apply(doc: &mut Document, op: &str, p: &[&str], o: &Options<'_>) -> Result<String, CliError> {
+    let e = |e: iec61850_kit::Error| CliError::Failed(e.to_string());
     match (op, p) {
         ("rename-ied", [old, new]) => doc.rename_ied(old, new).map(|_| format!("rename IED {old} → {new}")).map_err(e),
         ("remove-ied", [name]) => doc.remove_ied(name).map(|_| format!("remove IED {name}")).map_err(e),
@@ -126,8 +147,8 @@ fn apply(doc: &mut Document, op: &str, p: &[&str], o: &Options<'_>) -> Result<St
                 appid: hex16(o.appid, cur.as_ref().map(|c| c.appid), "--appid")?,
                 vlan_id: hex16(o.vlan, cur.as_ref().map(|c| c.vlan_id).or(Some(0)), "--vlan")?,
                 vlan_priority: num(o.vlan_priority, cur.as_ref().map(|c| c.vlan_priority).or(Some(4)), "--vlan-priority")?,
-                min_time_ms: o.min_time.map(|v| v.parse().map_err(|_| "--min-time needs milliseconds".to_string())).transpose()?,
-                max_time_ms: o.max_time.map(|v| v.parse().map_err(|_| "--max-time needs milliseconds".to_string())).transpose()?,
+                min_time_ms: o.min_time.map(|v| v.parse().map_err(|_| Usage::from("--min-time needs milliseconds"))).transpose()?,
+                max_time_ms: o.max_time.map(|v| v.parse().map_err(|_| Usage::from("--max-time needs milliseconds"))).transpose()?,
             };
             doc.set_gse_address(ied, ld, cb, &address).map(|_| format!("set GSE address of {ied}{ld}/{cb}")).map_err(e)
         }
@@ -146,12 +167,8 @@ fn apply(doc: &mut Document, op: &str, p: &[&str], o: &Options<'_>) -> Result<St
             let item = hitem(doc, o, o.what)?;
             doc.add_history(&item).map(|_| String::from("add history item")).map_err(e)
         }
-        ("rename-ied", _) => arity(2).map(|()| String::new()),
-        ("remove-ied", _) => arity(1).map(|()| String::new()),
-        ("gse" | "smv", _) => arity(3).map(|()| String::new()),
-        ("ap-address", _) => arity(4).map(|()| String::new()),
-        ("history", _) => arity(0).map(|()| String::new()),
-        (other, _) => Err(format!("unknown edit `{other}` (rename-ied, remove-ied, gse, smv, ap-address, history)")),
+        // `parse` has counted the arguments of every edit there is.
+        _ => Err(CliError::Failed(format!("{op}: wrong number of arguments"))),
     }
 }
 
@@ -167,24 +184,24 @@ fn current_smv(doc: &Document, ied: &str, ld: &str, cb: &str) -> Option<SmvAddre
     ld.logical_nodes.iter().flat_map(|n| &n.smv_controls).find(|s| s.name == cb)?.address.clone()
 }
 
-fn mac(given: Option<&str>, current: Option<MacAddr>) -> Result<MacAddr, String> {
+fn mac(given: Option<&str>, current: Option<MacAddr>) -> Result<MacAddr, Usage> {
     match given {
-        Some(m) => MacAddr::parse(m).map_err(|_| format!("--mac {m:?} is not a MAC address")),
-        None => current.ok_or_else(|| "the block has no address yet; give --mac".to_string()),
+        Some(m) => MacAddr::parse(m).map_err(|_| Usage(format!("--mac {m:?} is not a MAC address"))),
+        None => current.ok_or(Usage::from("the block has no address yet; give --mac")),
     }
 }
 
-fn hex16(given: Option<&str>, current: Option<u16>, flag: &str) -> Result<u16, String> {
+fn hex16(given: Option<&str>, current: Option<u16>, flag: &str) -> Result<u16, Usage> {
     match given {
-        Some(v) => u16::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| format!("{flag} needs a hexadecimal number")),
-        None => current.ok_or_else(|| format!("the block has no address yet; give {flag}")),
+        Some(v) => u16::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| Usage(format!("{flag} needs a hexadecimal number"))),
+        None => current.ok_or_else(|| Usage(format!("the block has no address yet; give {flag}"))),
     }
 }
 
-fn num(given: Option<&str>, current: Option<u8>, flag: &str) -> Result<u8, String> {
+fn num(given: Option<&str>, current: Option<u8>, flag: &str) -> Result<u8, Usage> {
     match given {
-        Some(v) => v.parse().map_err(|_| format!("{flag} needs a number")),
-        None => current.ok_or_else(|| format!("give {flag}")),
+        Some(v) => v.parse().map_err(|_| Usage(format!("{flag} needs a number"))),
+        None => current.ok_or_else(|| Usage(format!("give {flag}"))),
     }
 }
 
@@ -272,6 +289,8 @@ fn unified_diff(before: &str, after: &str, name: &str) -> String {
     let mut out = format!("--- {name}\n+++ {name}\n");
     let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, (k, _))| *k != ' ').map(|(i, _)| i).collect();
     let mut i = 0;
+    // The line numbers at `at`, carried from hunk to hunk rather than counted from the top.
+    let (mut at, mut a0, mut b0) = (0, 0, 0);
     while i < changed.len() {
         let start = changed.get(i).copied().unwrap_or(0).saturating_sub(3);
         let mut end = changed.get(i).copied().unwrap_or(0) + 3;
@@ -281,7 +300,11 @@ fn unified_diff(before: &str, after: &str, name: &str) -> String {
         }
         let end = end.min(ops.len().saturating_sub(1));
         let hunk = ops.get(start..=end).unwrap_or(&[]);
-        let (a0, b0) = ops.get(..start).unwrap_or(&[]).iter().fold((0, 0), |(x, y), (k, _)| (x + usize::from(*k != '+'), y + usize::from(*k != '-')));
+        for (k, _) in ops.get(at..start).unwrap_or(&[]) {
+            a0 += usize::from(*k != '+');
+            b0 += usize::from(*k != '-');
+        }
+        at = start;
         let (al, bl) = hunk.iter().fold((0, 0), |(x, y), (k, _)| (x + usize::from(*k != '+'), y + usize::from(*k != '-')));
         let _ = writeln!(out, "@@ -{},{al} +{},{bl} @@", a0 + 1, b0 + 1);
         for (k, l) in hunk {
@@ -292,45 +315,48 @@ fn unified_diff(before: &str, after: &str, name: &str) -> String {
     out
 }
 
-/// A shortest edit script (Myers). Above a bound on the number of differences the middle is
-/// shown as a replacement, which is still correct, just less minimal.
+/// Myers' forward pass: for each number of differences `d`, how far each diagonal had come
+/// before it — entry `k + d` for the diagonals `-d..=d`, which are the only ones the walk back
+/// asks about. `None` above `MAX_D` differences.
 #[allow(clippy::many_single_char_names)] // the paper's names: x, y, k, d, v, n, m
-fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
+fn search(a: &[&str], b: &[&str]) -> Option<Vec<Vec<u32>>> {
     const MAX_D: usize = 2_000;
     let (n, m) = (a.len(), b.len());
-    let offset = n + m + 1;
-    let mut v = vec![0usize; 2 * offset + 1];
-    let mut trace: Vec<Vec<usize>> = Vec::new();
-    let mut found = false;
-    'search: for d in 0..=(n + m).min(MAX_D) {
-        trace.push(v.clone());
+    let limit = (n + m).min(MAX_D);
+    let offset = limit + 1;
+    let mut v = vec![0u32; 2 * offset + 1];
+    let mut trace = Vec::new();
+    for d in 0..=limit {
+        trace.push(v.get(offset - d..=offset + d)?.to_vec());
         for k in (0..=2 * d).step_by(2) {
-            let k = k as isize - d as isize;
-            let idx = |k: isize| (k + offset as isize) as usize;
-            let mut x = if k == -(d as isize) || (k != d as isize && v.get(idx(k - 1)) < v.get(idx(k + 1))) {
-                v.get(idx(k + 1)).copied().unwrap_or(0)
-            } else {
-                v.get(idx(k - 1)).copied().unwrap_or(0) + 1
-            };
-            let mut y = (x as isize - k) as usize;
+            // The diagonal `k - d`.
+            let at = offset + k - d;
+            let (below, above) = (v.get(at - 1).copied()?, v.get(at + 1).copied()?);
+            let mut x = if k == 0 || (k != 2 * d && below < above) { above } else { below + 1 } as usize;
+            let mut y = (x + d).wrapping_sub(k);
             while x < n && y < m && a.get(x) == b.get(y) {
                 x += 1;
                 y += 1;
             }
-            if let Some(slot) = v.get_mut(idx(k)) {
-                *slot = x;
-            }
+            *v.get_mut(at)? = u32::try_from(x).ok()?;
             if x >= n && y >= m {
-                found = true;
-                break 'search;
+                return Some(trace);
             }
         }
     }
-    if !found {
+    None
+}
+
+/// A shortest edit script (Myers). Above a bound on the number of differences the middle is
+/// shown as a replacement, which is still correct, just less minimal.
+#[allow(clippy::many_single_char_names)]
+fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
+    let (n, m) = (a.len(), b.len());
+    let Some(trace) = search(a, b) else {
         let mut out: Vec<(char, &str)> = a.iter().map(|l| ('-', *l)).collect();
         out.extend(b.iter().map(|l| ('+', *l)));
         return out;
-    }
+    };
     // Walk the trace back from the end.
     let mut out = Vec::new();
     let (mut x, mut y) = (n, m);
@@ -345,9 +371,9 @@ fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
             break;
         }
         let k = x as isize - y as isize;
-        let idx = |k: isize| (k + offset as isize) as usize;
+        let idx = |k: isize| (k + d as isize) as usize;
         let prev_k = if k == -(d as isize) || (k != d as isize && v.get(idx(k - 1)) < v.get(idx(k + 1))) { k + 1 } else { k - 1 };
-        let prev_x = v.get(idx(prev_k)).copied().unwrap_or(0);
+        let prev_x = v.get(idx(prev_k)).copied().unwrap_or(0) as usize;
         let prev_y = (prev_x as isize - prev_k) as usize;
         while x > prev_x && y > prev_y {
             x -= 1;
@@ -382,6 +408,31 @@ mod tests {
     fn edit_script_is_minimal() {
         let s = edit_script(&["a", "b", "c"], &["a", "x", "c", "d"]);
         assert_eq!(s, [(' ', "a"), ('-', "b"), ('+', "x"), (' ', "c"), ('+', "d")]);
+    }
+
+    /// Two long files with few differences must not cost a copy of both per difference.
+    #[test]
+    fn the_trace_grows_with_the_differences_and_not_with_the_file() {
+        let a: Vec<String> = (0..50_000).map(|i| format!("line {i}")).collect();
+        let b: Vec<String> = a.iter().enumerate().map(|(i, l)| if i % 1000 == 0 { String::from("changed") } else { l.clone() }).collect();
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.iter().map(String::as_str).collect(), b.iter().map(String::as_str).collect());
+        let trace = search(&a, &b).unwrap_or_default();
+        assert_eq!(trace.len(), 101, "fifty lines out and fifty in");
+        assert_eq!(trace.iter().map(Vec::len).sum::<usize>(), 101 * 101);
+        let script = edit_script(&a, &b);
+        assert_eq!(script.iter().filter(|(k, _)| *k != ' ').count(), 100);
+        let kept: Vec<&str> = script.iter().filter(|(k, _)| *k != '-').map(|(_, l)| *l).collect();
+        assert_eq!(kept, b);
+        assert!(search(&vec!["a"; 3000], &vec!["b"; 3000]).is_none());
+    }
+
+    #[test]
+    fn later_hunks_have_the_right_line_numbers() {
+        let a = (1..=30).map(|i| i.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+        let b = a.replace("\n5\n", "\n5\nnew\n").replace("\n25\n", "\n");
+        let d = unified_diff(&a, &b, "f");
+        let headers: Vec<&str> = d.lines().filter(|l| l.starts_with("@@")).collect();
+        assert_eq!(headers, ["@@ -3,6 +3,7 @@", "@@ -22,7 +23,6 @@"]);
     }
 
     #[test]

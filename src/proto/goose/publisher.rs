@@ -145,6 +145,7 @@ impl PublisherConfig {
 pub struct Publisher {
     cfg: PublisherConfig,
     st_num: u32,
+    /// `sqNum` of the frame last built.
     sq_num: u32,
     t: UtcTime,
     simulation: bool,
@@ -182,6 +183,7 @@ impl Publisher {
         for v in initial_values {
             v.encode(&mut body)?;
         }
+        check_size(&cfg, body.len())?;
         let simulation = cfg.simulation;
         let bound = apdu_bound(&cfg, body.len());
         let apdu = Encoder::with_capacity(bound);
@@ -210,7 +212,7 @@ impl Publisher {
         self.st_num
     }
 
-    /// `sqNum` of the frame most recently built.
+    /// `sqNum` of the frame most recently built; 0 before the first one.
     pub const fn sq_num(&self) -> u32 {
         self.sq_num
     }
@@ -229,22 +231,34 @@ impl Publisher {
     /// Publish new data-set values as of `t`: `stNum` advances, `sqNum` restarts at 0 and
     /// the retransmission curve begins again, which is exactly what a state change means in
     /// IEC 61850-8-1.
+    ///
+    /// # Errors
+    ///
+    /// A value that cannot be encoded, or a data set too large for a frame. The state on the
+    /// wire is then unchanged and keeps being retransmitted.
     pub fn publish(&mut self, now: Instant, values: &[Value], t: UtcTime) -> Result<()> {
-        self.body.clear();
-        for v in values {
-            v.encode(&mut self.body)?;
-        }
-        self.members = values.len() as u32;
-        self.advance_state(now, t)
+        self.encode_scratch(values)?;
+        self.advance_state(now, values.len() as u32, t)
     }
 
-    /// Begin a new state: `stNum` advances, `sqNum` restarts and the curve begins again.
-    fn advance_state(&mut self, now: Instant, t: UtcTime) -> Result<()> {
+    /// Encode `values` beside the current state, which stays whole if any of them is refused.
+    fn encode_scratch(&mut self, values: &[Value]) -> Result<()> {
+        self.scratch.clear();
+        for v in values {
+            v.encode(&mut self.scratch)?;
+        }
+        check_size(&self.cfg, self.scratch.len())
+    }
+
+    /// Make the scratch data set the current state: `stNum` advances, `sqNum` restarts and the
+    /// curve begins again.
+    fn advance_state(&mut self, now: Instant, members: u32, t: UtcTime) -> Result<()> {
+        core::mem::swap(&mut self.body, &mut self.scratch);
+        self.members = members;
         self.t = t;
         // `stNum` wraps to 1, never to 0: 0 would be indistinguishable from an
         // uninitialised publisher.
         self.st_num = if self.st_num == u32::MAX { 1 } else { self.st_num.saturating_add(1) };
-        self.sq_num = 0;
         self.sent_in_state = 0;
         self.build(now)
     }
@@ -262,16 +276,11 @@ impl Publisher {
     /// The comparison is on encoded bytes, into a buffer the publisher keeps, so it costs
     /// one encode and no allocation.
     pub fn publish_if_changed(&mut self, now: Instant, values: &[Value], t: UtcTime) -> Result<bool> {
-        self.scratch.clear();
-        for v in values {
-            v.encode(&mut self.scratch)?;
-        }
+        self.encode_scratch(values)?;
         if self.members as usize == values.len() && self.scratch.as_bytes() == self.body.as_bytes() {
             return Ok(false);
         }
-        core::mem::swap(&mut self.body, &mut self.scratch);
-        self.members = values.len() as u32;
-        self.advance_state(now, t)?;
+        self.advance_state(now, values.len() as u32, t)?;
         Ok(true)
     }
 
@@ -308,6 +317,12 @@ impl Publisher {
     /// cheaper than the bookkeeping that would make patching safe.
     fn build(&mut self, now: Instant) -> Result<()> {
         let interval = self.cfg.retransmission.interval_after(self.sent_in_state);
+        // 0 marks a state change, so the counter resumes at 1 when it wraps.
+        self.sq_num = match (self.sent_in_state, self.sq_num) {
+            (0, _) => 0,
+            (_, u32::MAX) => 1,
+            (_, n) => n + 1,
+        };
         // Fields are destructured so the header can borrow the configuration while the
         // encoder is borrowed mutably.
         let Publisher { cfg, apdu, body, frame, t, st_num, sq_num, simulation, members, sent_in_state, .. } = self;
@@ -344,11 +359,19 @@ impl Publisher {
         }
         self.pending = true;
         self.sent_in_state = self.sent_in_state.saturating_add(1);
-        // `sqNum` wraps at the top of the range; 0 marks a state change, so it resumes at 1.
-        self.sq_num = if self.sq_num == u32::MAX { 1 } else { self.sq_num + 1 };
         self.next_send = Some(now.plus_millis(u64::from(interval)));
         Ok(())
     }
+}
+
+/// Refuse a data set whose frame could outgrow the 16-bit link-layer `Length` — with every field
+/// at its widest, so that a state whose first frame fits can be retransmitted for ever.
+fn check_size(cfg: &PublisherConfig, body_len: usize) -> Result<()> {
+    const LINK_FIELDS: usize = 8;
+    if apdu_bound(cfg, body_len) + LINK_FIELDS > usize::from(u16::MAX) {
+        return Err(Error::Encode("the data set does not fit a GOOSE frame"));
+    }
+    Ok(())
 }
 
 /// An upper bound on the encoded APDU: every field at its widest encoding.
@@ -505,5 +528,43 @@ mod tests {
         let mut c = cfg();
         c.gocb_ref = "IED1LD0/LLN0$GO$gcbü".into();
         assert!(Publisher::new(c, &[], UtcTime::default()).is_err());
+    }
+
+    /// The decoded `allData`, `stNum` and `sqNum` of the pending frame.
+    fn decoded(p: &mut Publisher) -> (u32, u32, Vec<Value>) {
+        let frame = p.poll_transmit().unwrap().to_vec();
+        let fr = Frame::parse(&frame).unwrap();
+        let pdu = GoosePduView::parse(fr.apdu).unwrap();
+        assert!(pdu.member_count_matches());
+        (pdu.st_num, pdu.sq_num, pdu.all_data_owned(&crate::common::Limits::DEFAULT).unwrap())
+    }
+
+    #[test]
+    fn a_failed_publish_leaves_the_current_state_on_the_wire() {
+        let old = [Value::Boolean(false), Value::VisibleString("ok".into())];
+        let unencodable = [Value::Boolean(true), Value::VisibleString("ä".into())];
+        let oversize = [Value::OctetString(alloc::vec![0; 70_000])];
+        for bad in [&unencodable[..], &oversize[..]] {
+            let mut p = Publisher::new(cfg(), &old, UtcTime::default()).unwrap();
+            p.on_timeout(Instant::ZERO).unwrap();
+            assert_eq!(decoded(&mut p), (1, 0, old.to_vec()));
+            assert!(p.publish(Instant::ZERO, bad, UtcTime::default()).is_err());
+            assert!(p.publish_if_changed(Instant::ZERO, bad, UtcTime::default()).is_err());
+            assert!(p.publish_if_changed(Instant::ZERO, bad, UtcTime::default()).is_err(), "refused every time, never `unchanged`");
+            assert_eq!(p.st_num(), 1);
+            p.on_timeout(Instant::ZERO.plus_millis(4)).unwrap();
+            assert_eq!(decoded(&mut p), (1, 1, old.to_vec()), "the old state is still retransmitted, whole");
+        }
+        assert!(Publisher::new(cfg(), &oversize, UtcTime::default()).is_err(), "and it cannot be the initial state either");
+    }
+
+    #[test]
+    fn sq_num_is_the_one_of_the_frame_last_built() {
+        let mut p = Publisher::new(cfg(), &[], UtcTime::default()).unwrap();
+        for expected in 0..4 {
+            p.on_timeout(p.next_timeout().unwrap()).unwrap();
+            let on_the_wire = take(&mut p).unwrap().1;
+            assert_eq!((p.sq_num(), on_the_wire), (expected, expected));
+        }
     }
 }
